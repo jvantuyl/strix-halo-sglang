@@ -42,13 +42,17 @@ pieces needed for a Mamba hybrid prefix were missing:
    number of retries, charges nothing while deferred, then drops the hold,
    clears the plan and every charged field, and recomputes from scratch.
 
-The CPU gate replays both profiles:
+The CPU gate is one command that replays both profiles:
 
 ```sh
-TMPDIR=/var/tmp python3 tests/check_patches.py
-TMPDIR=/var/tmp SGLANG_BACKPORT_PROFILE=hicache-trial \
-    python3 tests/check_patches.py --test-hicache-disk
+TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk
 ```
+
+It runs the production replay first (patch 66 asserts the fence and fsched
+guard, and that the trial helpers are absent), then the trial replay with the
+focused checks. Setting `SGLANG_BACKPORT_PROFILE` explicitly keeps a
+single-profile run, e.g.
+`SGLANG_BACKPORT_PROFILE=hicache-trial python3 tests/check_patches.py --test-hicache-disk`.
 
 The focused test ([check_hicache_disk.py](../tests/check_hicache_disk.py)) runs
 the real `HiCacheFile` backend in a temporary directory and loads the patched
@@ -57,9 +61,12 @@ covers: a real-file round trip restoring distinct target/draft KV, QSA indexer
 pages and the recurrent slot into both the request and the published node;
 belief publication only at the storage ack with staging leased until then; a
 deleted sidecar shortening the existence query and re-arming the write; a
-cancelled hold publishing nothing and its slots safely reused; recurrent
-pressure deferring without charge or reservation, bounded fallback, and fsched
-eligibility/ownership including the continuing-chunk no-double-charge rule.
+cancelled hold, and a load failure after the request state slot was prepared,
+publishing nothing and safely reusing the drained slots; recurrent pressure
+deferring without charge or reservation, bounded fallback, the one-time
+request-slot plus node-copy debit on a fresh staged hit, the redundant node
+copy freed only at the fill ack, and fsched eligibility/ownership including
+the continuing-chunk no-double-charge rule.
 
 Not covered here: GPU numerics of the restored state, and multi-window
 streaming. Both stay on the milestone's GPU gate.

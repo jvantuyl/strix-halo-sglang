@@ -24,8 +24,10 @@ The trial build profile replays the same steps with its restore pair:
     TMPDIR=/var/tmp SGLANG_BACKPORT_PROFILE=hicache-trial \\
         python3 tests/check_patches.py --test-hicache-disk
 
-``--test-hicache-disk`` runs the focused buffer-only file-backend and
-fsched eligibility/ownership checks against the replayed trial tree.
+``--test-hicache-disk`` replays both build profiles in one invocation
+(production first, then the trial profile) and runs the focused buffer-only
+file-backend and fsched eligibility/ownership checks against the trial tree.
+Setting ``SGLANG_BACKPORT_PROFILE`` explicitly keeps the single-profile run.
 """
 from __future__ import annotations
 
@@ -123,7 +125,35 @@ def run_step(cmd: list[str], cwd: Path | None = None) -> tuple[bool, str]:
     return r.returncode == 0, " | ".join(tail)
 
 
+def run_both_profiles() -> int:
+    """The milestone gate: replay production, then the trial profile.
+
+    One clone applies one profile's patches, so the two replays are separate
+    child runs. Only the trial tree carries the focused file/ownership cases,
+    and the production replay proves they did not leak into it.
+    """
+    base_args = [a for a in sys.argv[1:] if a != "--test-hicache-disk"]
+    script = str(Path(__file__).resolve())
+    for profile in ("production", "hicache-trial"):
+        cmd = [sys.executable, script, *base_args]
+        if profile == "hicache-trial":
+            cmd.append("--test-hicache-disk")
+        print(f"\n===== {profile} profile replay =====", flush=True)
+        result = subprocess.run(
+            cmd, env=dict(os.environ, SGLANG_BACKPORT_PROFILE=profile)
+        )
+        if result.returncode != 0:
+            print(f"\n{profile} profile replay FAILED (exit {result.returncode}).")
+            return result.returncode
+    return 0
+
+
 def main() -> int:
+    if "--test-hicache-disk" in sys.argv and not os.environ.get(
+        "SGLANG_BACKPORT_PROFILE"
+    ):
+        # The approved CPU command has no profile: prove both build profiles.
+        return run_both_profiles()
     print("Dockerfile invariants:")
     repo = arg_default("SGL_REPO") or ""
     ref = arg_default("SGL_BRANCH") or ""

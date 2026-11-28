@@ -20,10 +20,15 @@ Covered here (VAL-SHORT-003 / VAL-SHORT-004):
   * missing side-state: a hole in one pool is visible to the existence query
     and re-arms the per-pool backup gate;
   * cancel/failure: a cancelled hold frees KV and Mamba staging, publishes
-    nothing, and the slots are safe to reuse;
+    nothing, and the slots are safe to reuse; a load failure after the
+    request state slot is prepared gives that slot back before the retry;
   * admission pressure: an unavailable recurrent slot defers the request
     without charging it or consuming staging; the bounded retry drops the
     hold and falls back to recompute without leaking a reservation;
+  * admission charge: a fresh staged hit debits its request slot and node
+    copy exactly once, and a continuing chunk re-charges nothing;
+  * copy ownership: a node copy the insert reports as already present is freed
+    only at the fill ack, while a needed copy and the request slot survive;
   * fsched eligibility: pending I/O and oversized recurrent reservations skip
     the auction while unrelated runnable candidates stay eligible, and a
     continuing chunk keeps its already-owned slot without a re-charge.
@@ -328,8 +333,10 @@ class FakeReq:
 class FakeMambaAllocator:
     def __init__(self, pool):
         self.pool = pool
+        self.allocs = 0
 
     def alloc(self, n):
+        self.allocs += 1
         return self.pool.alloc(n)
 
     def free(self, idx):
@@ -442,6 +449,7 @@ class FakeCacheController:
         self._op = 100
         self.load_ops = []
         self.last_load = torch.empty(0, dtype=torch.int64)
+        self.fail_next_load = False
 
     def start_writing(self):
         pass
@@ -513,6 +521,9 @@ class FakeCacheController:
         pass
 
     def load(self, host_indices, node_id=-1, extra_pools=None):
+        if self.fail_next_load:
+            self.fail_next_load = False
+            return None
         kv_dst = self.device_pools["kv"].alloc(len(host_indices))
         if kv_dst is None:
             return None
@@ -572,6 +583,7 @@ class FakeCache:
         self.req_to_token_pool = FakeReqPool()
         self.deferred = []
         self._desc = "fake cache"
+        self.mamba_exist_on_insert = False
 
     def inc_lock_ref(self, node_id):
         return base.IncLockRefResult(node_id=node_id)
@@ -614,7 +626,11 @@ class FakeCache:
 
     def insert(self, params):
         self.inserted.append(params)
-        return base.InsertResult(prefix_len=len(params.key), last_device_node=1)
+        return base.InsertResult(
+            prefix_len=len(params.key),
+            last_device_node=1,
+            mamba_exist=self.mamba_exist_on_insert,
+        )
 
     def match_prefix(self, params):
         return types.SimpleNamespace(
@@ -781,6 +797,7 @@ def make_pipeline():
     tree = FakeTreeCore(devices[PoolName.KV], devices[PoolName.MAMBA])
     cache = FakeCache(controller, sidecars)
     cache.tree_core = tree
+    entries[PoolName.MAMBA].device_free_fn = devices[PoolName.MAMBA].release
 
     mamba_cls, buffer_ctx = load_mamba_component()
     mamba_comp = mamba_cls.__new__(mamba_cls)
@@ -1003,6 +1020,10 @@ def test_round_trip() -> None:
     node_slot = int(inserted.mamba_value[0])
     req_slot = int(req.kv.mamba_pool_idx)
     check(
+        "non-redundant node copy is retained past the ack",
+        node_slot not in mamba_dev.free,
+    )
+    check(
         "node copy carries the recurrent checkpoint",
         torch.equal(mamba_dev.data[node_slot], mamba_dev.data[SOURCE_MAMBA_SLOT]),
     )
@@ -1156,6 +1177,97 @@ def test_cancel_and_reuse() -> None:
             env.devices[PoolName.MAMBA].data[int(req.kv.mamba_pool_idx)],
             torch.full((8,), 7, dtype=torch.uint8),
         ),
+    )
+
+
+def test_load_back_failure_rollback() -> None:
+    print("a failed load-back rolls back its slot and is safely retried:")
+    env = make_pipeline()
+    write_node(env)
+    kv_host = env.pools[PoolName.KV].host_pool
+    mamba_host = env.pools[PoolName.MAMBA].host_pool
+    beliefs_before = len(env.cache.storage_existence_cache)
+    inserts_before = len(env.cache.inserted)
+    req, read_kv, read_mamba, _, _, planned = stage_fetch(env)
+    check("fetch completed before the failure", planned)
+
+    # The recurrent slot is prepared before cc.load runs; a load failure after
+    # that allocation must give the slot back before the retry.
+    alloc = env.cache.req_to_token_pool.mamba_allocator
+    mamba_free_before = list(alloc.pool.free)
+    allocs_before = alloc.allocs
+    env.controller.fail_next_load = True
+    env.pipeline.max_staged_admission_defers = 1
+    check("failed load-back returns None", load_back(env, req) is None)
+    check(
+        "failure reached the prepared state slot",
+        alloc.allocs == allocs_before + 1,
+        f"allocs={alloc.allocs}",
+    )
+    check(
+        "failure gives the request state slot back",
+        req.kv.mamba_pool_idx is None and alloc.pool.free == mamba_free_before,
+    )
+    check(
+        "failure publishes nothing",
+        len(env.cache.inserted) == inserts_before
+        and len(req.prefix_indices) == 0
+        and len(env.cache.storage_existence_cache) == beliefs_before,
+    )
+    check(
+        "exhausted failure drains staging and the hold",
+        req.cache_request_handle not in env.pipeline.staged_prefetches
+        and int(read_kv[0]) in kv_host.free_tokens
+        and int(read_mamba[0]) in mamba_host.free_tokens
+        and not env.pipeline.ongoing_buffer_load_back,
+    )
+
+    # The drained request slots and KV staging carry the next attempt.
+    req2, _, _, _, _, planned2 = stage_fetch(env)
+    check("retry after the failure stages again", planned2)
+    loaded = load_back(env, req2)
+    check("retry after the failure succeeds", loaded is not None)
+    env.pipeline.try_finish_load_back(-1)
+    check(
+        "retry restores the recurrent checkpoint into a fresh slot",
+        torch.equal(
+            env.devices[PoolName.MAMBA].data[int(req2.kv.mamba_pool_idx)],
+            env.devices[PoolName.MAMBA].data[SOURCE_MAMBA_SLOT],
+        ),
+    )
+
+
+def test_redundant_node_copy_ack() -> None:
+    print("a redundant node copy is freed only at the fill ack:")
+    env = make_pipeline()
+    write_node(env)
+    env.cache.mamba_exist_on_insert = True
+    req, read_kv, read_mamba, _, _, planned = stage_fetch(env)
+    check("fetch completed before the redundant insert", planned)
+    loaded = load_back(env, req)
+    check("load-back publishes the span", loaded is not None)
+    inserted = env.cache.inserted[-1]
+    node_slot = int(inserted.mamba_value[0])
+    req_slot = int(req.kv.mamba_pool_idx)
+    mamba_dev = env.devices[PoolName.MAMBA]
+    check(
+        "node copy stays live until the fill ack",
+        node_slot not in mamba_dev.free,
+    )
+    env.pipeline.try_finish_load_back(-1)
+    check(
+        "fill ack frees the redundant node copy",
+        node_slot in mamba_dev.free,
+    )
+    check(
+        "fill ack keeps the request slot and its state",
+        req_slot not in mamba_dev.free
+        and torch.equal(mamba_dev.data[req_slot], mamba_dev.data[SOURCE_MAMBA_SLOT]),
+    )
+    check(
+        "fill ack frees the host bounce",
+        int(read_kv[0]) in env.pools[PoolName.KV].host_pool.free_tokens
+        and int(read_mamba[0]) in env.pools[PoolName.MAMBA].host_pool.free_tokens,
     )
 
 
@@ -1377,9 +1489,8 @@ def test_admission_charge() -> None:
     print("recurrent admission charge (no double charge on continuation):")
     tree = ast.parse((ROOT / "srt/managers/schedule_policy.py").read_text())
     cls = next(n for n in tree.body if getattr(n, "name", None) == "PrefillAdder")
-    cls.body = [
-        n for n in cls.body if getattr(n, "name", None) == "_mamba_gap_budget_for_req"
-    ]
+    wanted = {"_mamba_gap_budget_for_req", "_update_prefill_budget"}
+    cls.body = [n for n in cls.body if getattr(n, "name", None) in wanted]
     cls.bases = []
     cls.decorator_list = []
     module = ast.Module(
@@ -1411,6 +1522,64 @@ def test_admission_charge() -> None:
         "continuing chunk still charges an unconsumed host hit",
         adder._mamba_gap_budget_for_req(req, include_host_hit=True) == 16,
     )
+
+    # Commit the reservation exactly once: the fresh staged hit debits the
+    # request slot plus its node copy; the continuation debits nothing.
+    class _Budget:
+        def __init__(self):
+            self.calls = []
+
+        def reserve(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+
+    adder.ceil_paged_tokens = lambda n: n
+    adder.memory_budget = _Budget()
+    adder.dllm_config = None
+    adder.rem_chunk_tokens = None
+    adder.rem_input_tokens = 1000
+    adder.rem_mamba_slots = 4
+    adder.log_hit_tokens = 0
+    adder.log_input_tokens = 0
+    adder.reprocessed_log_hit_tokens = 0
+    adder.reprocessed_log_input_tokens = 0
+    fresh = FakeReq()
+    fresh.mamba_host_hit_length = 1
+    adder._update_prefill_budget(
+        0,
+        10,
+        4,
+        False,
+        mamba_gap_reserve=adder._mamba_gap_budget_for_req(
+            fresh, include_host_hit=True
+        ),
+    )
+    check(
+        "fresh staged hit debits both reserved slots once",
+        adder.rem_mamba_slots == 2,
+        f"rem={adder.rem_mamba_slots}",
+    )
+    check(
+        "the reservation rides the shared memory budget",
+        len(adder.memory_budget.calls) == 1
+        and adder.memory_budget.calls[0][1]["extra_tokens"] == 32,
+    )
+    continuing = FakeReq()
+    continuing.kv.holds_mamba = True
+    continuing.mamba_host_hit_length = 1
+    adder._update_prefill_budget(
+        0,
+        10,
+        4,
+        False,
+        mamba_gap_reserve=adder._mamba_gap_budget_for_req(continuing),
+        is_chunked_continuation=True,
+    )
+    check(
+        "a continuing chunk leaves the slot count untouched",
+        adder.rem_mamba_slots == 2,
+        f"rem={adder.rem_mamba_slots}",
+    )
+
     adder._mamba_slot_cost = 0
     req.kv.holds_mamba = False
     check("no mamba pool means no charge", adder._mamba_gap_budget_for_req(req, include_host_hit=True) == 0)
@@ -1421,6 +1590,8 @@ def main() -> int:
         test_round_trip()
         test_side_state_hole()
         test_cancel_and_reuse()
+        test_load_back_failure_rollback()
+        test_redundant_node_copy_ack()
         test_admission_pressure()
         test_fsched_eligibility()
         test_admission_charge()
