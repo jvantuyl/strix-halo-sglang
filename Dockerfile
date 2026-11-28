@@ -595,3 +595,15 @@ RUN python3 -c 'from sglang.srt.mem_cache.cpp_utils.native_hash import get_nativ
 # --- patch 62: log the fully-idle transition after real inference work ---
 COPY patches/patch_scheduler_idle_log.py /tmp/patch_scheduler_idle_log.py
 RUN python3 /tmp/patch_scheduler_idle_log.py && rm /tmp/patch_scheduler_idle_log.py
+
+# --- patch 63: underline the leading batch heading in scheduler status lines ---
+COPY patches/patch_batch_heading_underline.py /tmp/patch_batch_heading_underline.py
+RUN python3 /tmp/patch_batch_heading_underline.py && rm /tmp/patch_batch_heading_underline.py
+
+# --- patch 64: allow fsched with native non-speculative decode ---
+COPY patches/patch_fsched_mtp_off.py /tmp/patch_fsched_mtp_off.py
+RUN python3 /tmp/patch_fsched_mtp_off.py && rm /tmp/patch_fsched_mtp_off.py
+
+# --- patch 65: request-scoped SSE prefill progress comments ---
+COPY patches/patch_prefill_heartbeat.py /tmp/patch_prefill_heartbeat.py
+RUN python3 /tmp/patch_prefill_heartbeat.py && rm /tmp/patch_prefill_heartbeat.py

@@ -141,6 +141,9 @@ part of the rollback.
 | [60](../patches/60-gigachat35-parser-names.md) | Accept `gigachat35` for both `--tool-call-parser` and `--reasoning-parser` | Both CLI choices are live. No detector or default changes. |
 | [61](../patches/61-ple-hotset-eviction.md) | Bound PLE hotset replacement to 4,096 rows per fill, reuse the selected slots and count actual fills | Live in the host-side embedding cache, not KV. `tests/check_ple_hotset_eviction.py`. |
 | [62](../patches/62-scheduler-idle-log.md) | Emit one INFO line after five seconds fully idle | Waiting, chunked and overlapping work must drain first. A new request cancels the pending notice. Health probes and control polling alone do not trigger it. `tests/check_scheduler_idle_log.py`. |
+| [63](../patches/63-batch-heading-underline.md) | Underline the leading mixed, decode and prefill batch headings | Live. Existing field colors and structured events stay unchanged. `SGLANG_QWEN4_STATUS_COLOR=0` keeps headings plain. |
+| [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
+| [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 

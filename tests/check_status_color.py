@@ -28,7 +28,7 @@ SITES = [
      "\x1b[93m", "#pending-token"),
     ("m", 'f"{_CLR_PRE}input throughput (token/s): {self.last_input_throughput:.2f}{_CLR_END}"',
      "\x1b[96m", "input throughput (token/s)"),
-    ("m", 'f"Decode batch{iter_msg}, {_CLR_RUN}#running-req: {num_running_reqs}{_CLR_END}, {token_usage_msg}"',
+    ("m", 'f"{_BATCH_UL}Decode batch{iter_msg}{_BATCH_UL_END}, {_CLR_RUN}#running-req: {num_running_reqs}{_CLR_END}, {token_usage_msg}"',
      "\x1b[95m", "#running-req"),
     ("m", 'f"{_CLR_GEN}gen throughput (token/s): {self.last_gen_throughput:.2f}{_CLR_END}, "',
      "\x1b[92m", "gen throughput (token/s)"),

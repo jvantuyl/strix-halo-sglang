@@ -176,7 +176,7 @@ class MemorySampler(threading.Thread):
         self.cg = cgroup_dir(container)
         self.period = period
         self.samples = []
-        self._stop = threading.Event()
+        self._stop_sampling = threading.Event()
         self.container = container
 
     def sample(self):
@@ -202,15 +202,15 @@ class MemorySampler(threading.Thread):
         return s
 
     def run(self):
-        while not self._stop.is_set():
+        while not self._stop_sampling.is_set():
             try:
                 self.samples.append(self.sample())
             except OSError:
                 pass
-            self._stop.wait(self.period)
+            self._stop_sampling.wait(self.period)
 
     def stop(self):
-        self._stop.set()
+        self._stop_sampling.set()
 
     def window(self, t0, t1):
         """Extremes over [t0, t1] (plus one sample either side so short windows are covered)."""
@@ -408,9 +408,32 @@ def main():
     ap.add_argument("--concurrent-gen", type=int, default=200, help="tokens generated per concurrent stream")
     ap.add_argument("--passes", type=int, default=1, help="repeat everything (the first pass warms Triton)")
     ap.add_argument("--out", default=None, help="append one JSON line per scenario row")
+    ap.add_argument("--profile", choices=["classic", "mtp-v1"], default="classic")
+    ap.add_argument("--phase", choices=["qualify", "fixture", "diagnostic", "headline"], default="headline")
+    ap.add_argument("--arm", choices=["on", "off"])
+    ap.add_argument("--pass-id", type=int, default=1)
+    ap.add_argument("--fpm", help="private forward-pass metrics subscriber IPC endpoint")
+    ap.add_argument("--invocation", help="private systemd invocation for PLE reports")
     args = ap.parse_args()
 
     srv = Server(args.base, args.model)
+    if args.profile == "mtp-v1":
+        # Use the same Python for both instrumented and headline launches.
+        # A systemd controller may start us with distro Python rather than
+        # the user's configured mise interpreter with the metrics libraries.
+        from importlib.util import find_spec
+        from pathlib import Path
+        from shutil import which
+        if not all(find_spec(name) for name in ("msgspec", "zmq")):
+            if which("mise"):
+                resolved = subprocess.run(["mise", "which", "python"], capture_output=True, text=True)
+                if resolved.returncode == 0:
+                    exe = Path(resolved.stdout.strip())
+                    if exe.is_absolute() and exe.resolve() != Path(sys.executable).resolve():
+                        os.execv(exe, [str(exe), *sys.argv])
+            ap.error("mtp-v1 requires msgspec and pyzmq in the benchmark Python")
+        from mtp_profile import run_profile
+        return run_profile(args, srv)
     info = srv.info()
     mem = MemorySampler(args.container)
     mem.start()

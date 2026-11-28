@@ -1,7 +1,8 @@
-"""Patch 58: run inside the image, with the repo mounted, no GPU or server."""
+"""Patches 58/63: run inside the image, with the repo mounted, no GPU or server."""
 
 import io
 import json
+import os
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -21,6 +22,12 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 import journal_stats
+
+
+def heading(text):
+    if os.environ.get("SGLANG_QWEN4_STATUS_COLOR") == "0":
+        return text
+    return "\x1b[4m" + text + "\x1b[24m"
 
 
 def make_batch(prefill_lens, n_decode):
@@ -78,7 +85,7 @@ class ReportingTest(unittest.TestCase):
 
     def test_mixed(self):
         line, fields = self.report(make_batch([1856], 3))
-        self.assertTrue(line.startswith("Mixed batch [42], prefill rows/positions: 1/1856, "
+        self.assertTrue(line.startswith(heading("Mixed batch [42]") + ", prefill rows/positions: 1/1856, "
                                         "decode rows/positions: 3/3, total positions: 1859, "), line)
         expected = dict(batch_mode="mixed", prefill_rows=1, decode_rows=3,
                         prefill_positions=1856, decode_positions=3, total_positions=1859)
@@ -92,7 +99,7 @@ class ReportingTest(unittest.TestCase):
         batch.reqs, batch.decoding_reqs, batch.extend_lens = [], None, None
         self.reporter.scheduler.running_batch = batch
         line, fields = self.report(result, n_pre=2, new=124, replay=4)
-        self.assertIn("Mixed batch [42], prefill rows/positions: 2/128, "
+        self.assertIn(heading("Mixed batch [42]") + ", prefill rows/positions: 2/128, "
                       "decode rows/positions: 2/2, total positions: 130", line)
         self.assertEqual((fields["prefill_positions"], fields["replay_token"],
                           fields["cached_token"]), (128, 4, 64))
@@ -102,7 +109,7 @@ class ReportingTest(unittest.TestCase):
         batch.return_logprob = True  # native pure fallback despite running requests
         for b, it in [(batch, 42), (None, 99)]:
             line, fields = self.report(b, new=12)
-            self.assertEqual(line, f"Prefill batch [{it}], #new-seq: 1, #new-token: 12, "
+            self.assertEqual(line, heading(f"Prefill batch [{it}]") + ", #new-seq: 1, #new-token: 12, "
                              f"#cached-token: 64, token usage: 0.25, {mr._CLR_RUN}#running-req: 7"
                              f"{mr._CLR_END}, {mr._CLR_QUEUE}#queue-req: 0{mr._CLR_END}, "
                              f"{mr._CLR_PEND}#pending-token: 0{mr._CLR_END}, backend: False, "
@@ -110,36 +117,63 @@ class ReportingTest(unittest.TestCase):
             self.assertNotIn("batch_mode", fields)
             self.assertNotIn("total_positions", fields)
 
-    def test_pure_decode(self):
+    def report_decode(self):
         r = self.reporter
         batch = make_batch([1], 0)
         batch.forward_mode = ForwardMode.DECODE
         r.forward_ct_decode = r.decode_log_interval = 1
         r.last_decode_stats_tic, r.num_generated_tokens = 10, 6
+        r._event_pub.reset_mock()
         with self.assertLogs(mr.logger, "INFO") as logs:
             r.report_decode_stats(False, batch, 6)
-        line = logs.records[0].getMessage()
-        self.assertTrue(line.startswith("Decode batch [42], "), line)
-        self.assertNotIn("positions", line)
-        self.assertIsNone(journal_stats.PREFILL_RE.search(line))
         step, event = r._event_pub.emit.call_args_list
         self.assertEqual((step.kwargs["kind"], event.args), ("D", ("decode_batch",)))
         self.assertNotIn("batch_mode", event.kwargs)
+        return logs.records[0].getMessage()
+
+    def test_pure_decode(self):
+        line = self.report_decode()
+        self.assertTrue(line.startswith(heading("Decode batch [42]") + ", "), line)
+        self.assertNotIn("positions", line)
+        self.assertIsNone(journal_stats.PREFILL_RE.search(line))
+
+    def test_all_headings_with_and_without_iteration(self):
+        for numbered in (False, True):
+            with patch.object(mr, "LOG_FORWARD_ITERS", numbered):
+                for label, line in (
+                    ("Decode", self.report_decode()),
+                    ("Prefill", self.report(make_batch([12], 0))[0]),
+                    ("Mixed", self.report(make_batch([12], 1))[0]),
+                ):
+                    with self.subTest(label=label, numbered=numbered):
+                        prefix, rest = line.split(", ", 1)
+                        self.assertEqual(prefix, heading(label + " batch" + (" [42]" if numbered else "")))
+                        self.assertNotIn("\x1b[4m", rest)
+                        self.assertNotIn("\x1b[24m", rest)
+                        if os.environ.get("SGLANG_QWEN4_STATUS_COLOR") == "0":
+                            self.assertNotIn("\x1b", line)
 
     def test_journal_totals_with_both_labels(self):
         pure, _ = self.report(make_batch([12], 0), new=12)
         with patch.object(mr, "LOG_FORWARD_ITERS", False):
             mixed, _ = self.report(make_batch([1856], 3))
-        self.assertTrue(mixed.startswith("Mixed batch, "), mixed)
-        journal = NS(stdout="\n".join([pure, mixed, "Decode batch, accept len: 3.12, "
-                                       "accept rate: 0.71, gen throughput (token/s): 25.0"]))
+        self.assertTrue(mixed.startswith(heading("Mixed batch") + ", "), mixed)
+        r = self.reporter
+        r.scheduler.spec_algorithm = NS(is_none=lambda: False, is_dspark=lambda: False)
+        r.spec_num_accept_tokens, r.spec_num_forward_ct, r.spec_num_correct_drafts = 12, 4, 8
+        r.spec_num_cap_tokens = r.spec_num_block_accept_tokens = 0
+        r.spec_total_num_accept_tokens = r.spec_total_num_forward_ct = 0
+        with patch.object(mr, "get_spec", return_value=NS(speculative_num_draft_tokens=4)):
+            decode = self.report_decode()
+        journal = NS(stdout="\n".join([pure, mixed, decode]))
         with patch.object(sys, "argv", ["journal_stats.py", "--json"]), \
              patch.object(journal_stats.subprocess, "run", return_value=journal), \
              redirect_stdout(io.StringIO()) as stdout:
             journal_stats.main()
         epoch, = json.loads(stdout.getvalue())
-        self.assertEqual((epoch["prefill_tokens"], epoch["prefill_tp"], epoch["gen_tp"]),
-                         (1868, [6.0, 928.0], [25.0]))
+        self.assertEqual((epoch["prefill_tokens"], epoch["prefill_tp"], epoch["gen_tp"],
+                          epoch["accept_len"], epoch["accept_rate"]),
+                         (1868, [6.0, 928.0], [3.0], [3.0], [0.67]))
 
 
 if __name__ == "__main__":

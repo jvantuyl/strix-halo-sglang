@@ -211,6 +211,9 @@ def check_pinned_tree(src: Path, steps: list[tuple[str, str]]) -> int:
     )
     check("scheduler idle transition regressions", result.returncode == 0)
 
+    result = subprocess.run([sys.executable, str(ROOT / "tests/check_fsched_mtp_off.py"), str(src)])
+    check("fsched MTP-on/off startup and service accounting", result.returncode == 0)
+
     if "--test-ple-hotset" in sys.argv:
         # Exercise the replayed source before the temporary checkout is removed.
         test = ROOT / "tests/check_ple_hotset_eviction.py"

@@ -55,6 +55,9 @@
 #     2 GiB of host RAM on the scheduler's RSS. Neither is bandwidth-bound
 #     (a bs-row gather per step; idle without images). Set it empty to keep
 #     every weight in VRAM.
+#   - SGLANG_PREFILL_HEARTBEAT (1 for this deployment): open generation SSE
+#     after dispatch, then send a comment after each completed prompt block.
+#     Set to 0 to disable. Non-streaming JSON is unchanged.
 #   - Chat template: configs/chat/qwen38.jinja, the checkpoint's stock template
 #     plus a `default_system_prompt` kwarg (QWEN38_CHAT_TEMPLATE= to use the
 #     checkpoint's own file). The server-wide defaults go in through
@@ -240,6 +243,7 @@ docker run --name "$NAME" \
     -e SGLANG_USE_AITER=0 \
     -e SGLANG_QWEN4_PLE_FILE_SKIP_DEVICE_CHECK=1 \
     -e SGLANG_HOST_PARKED_PARAMS="$HOST_PARKED_PARAMS" \
+    -e SGLANG_PREFILL_HEARTBEAT="${SGLANG_PREFILL_HEARTBEAT:-1}" \
     "${STRICT_THINKING_ARGS[@]}" \
     "${DOCKER_ARGS[@]}" \
     "$IMAGE" \

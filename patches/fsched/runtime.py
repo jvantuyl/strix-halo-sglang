@@ -1,4 +1,4 @@
-"""Time-share scheduler for the pinned gfx1151 Qwen NEXTN configuration.
+"""Time-share scheduler for the pinned gfx1151 Qwen configuration.
 
 This module never mutates KV, a ScheduleBatch, or another policy's queue.
 Durations are seconds. Only the worker's stream events constitute measurements.
@@ -37,18 +37,26 @@ def shares(weights):
     return {k: v / total for k, v in scaled.items()}
 
 
-def cost(p, g):
+def cost(p, g, speculative=True):
     # Recorded pass 1/2 calibration, not measured per-request GPU time.
     pt = p / (671.58245 + (758.48711 - 671.58245) * max(0, p-1) / 2047)
     if not g:
         return pt, 0.
     if p:
         return pt, 1 / 6.0068035
-    grid = ((1, 25.98013), (4, 12.45013), (8, 8.563835), (12, 6.93829))
+    if g > CAP:
+        raise ValueError("fsched calibration ends at 12 generation rows")
+    if speculative:
+        grid = ((1, 25.98013), (4, 12.45013), (8, 8.563835), (12, 6.93829))
+        output_per_round = 3.1219512
+    else:
+        # Historical cap-20 plain-graphs A/B, warm pass, per-stream tok/s.
+        # The 16-stream point brackets our 12-row cap; not a new run on stock.
+        grid = ((1, 15.76), (4, 9.24), (8, 7.91), (16, 6.45))
+        output_per_round = 1.
     for (lo, a), (hi, b) in zip(grid, grid[1:]):
         if g <= hi:
-            return 0., 3.1219512 / (a + (b-a) * (g-lo) / (hi-lo))
-    raise ValueError("fsched calibration ends at 12 generation rows")
+            return 0., output_per_round / (a + (b-a) * (g-lo) / (hi-lo))
 
 
 def position_limit(g):
@@ -135,7 +143,8 @@ class Edge:
 
 
 class Round:
-    def __init__(self, waiting, chunk, gen, slots, page, grid):
+    def __init__(self, waiting, chunk, gen, slots, page, grid, speculative=True):
+        self.speculative = speculative
         self.gen = [account(r) for r in gen if not r.finished()]
         self.page = page
         self.slots = min(slots, CAP - len(self.gen))
@@ -188,7 +197,7 @@ class Round:
                 if n <= 0 or used > left or (size < e.work and partial not in (None, r)):
                     continue
                 parts = e.split(old, size)
-                dt = sum(cost(sum(alloc.values())+n, g))
+                dt = sum(cost(sum(alloc.values())+n, g, self.speculative))
                 rank = (r is self.chunk and not old, self.guard in parts and not paid[self.guard],
                         sum(a.lag + self.rate[a]*dt - paid[a] for a in parts), -e.work)
                 if best is None or rank > best[0]:
@@ -219,11 +228,11 @@ class Round:
             served = set(self.gen if gen else ())
             for r, n in alloc.items():
                 served.update(self.edges[r].split(0, n))
-            pt, gt = cost(sum(alloc.values()), g)
+            pt, gt = cost(sum(alloc.values()), g, self.speculative)
             plans[name] = (alloc, debt + GEN*(pt+gt) - gt, self.guard in served)
         if any(v[2] for v in plans.values()):
             plans = {k:v for k,v in plans.items() if v[2]}
-        band = BAND * (1-GEN) * cost(0, len(self.gen))[1] if self.gen else 0.
+        band = BAND * (1-GEN) * cost(0, len(self.gen), self.speculative)[1] if self.gen else 0.
         if "mixed" in plans and max(abs(debt), abs(plans["mixed"][1])) <= band:
             name = "mixed"
         else:
@@ -238,8 +247,9 @@ class Round:
 
 
 class FairScheduler:
-    def __init__(self, page, grid):
+    def __init__(self, page, grid, speculative=True):
         self.page, self.grid = page, grid
+        self.speculative = speculative
         self.debt = 0.
         self.epoch = self.sequence = 0
         self.pending = deque()
@@ -260,7 +270,7 @@ class FairScheduler:
         self.name = "native"
 
     def plan(self, waiting, chunk, running, slots):
-        self.round = Round(waiting, chunk, running, slots, self.page, self.grid)
+        self.round = Round(waiting, chunk, running, slots, self.page, self.grid, self.speculative)
         self.name, queue, limit = self.round.choose(self.debt)
         return self.name, queue, limit
 
@@ -278,7 +288,7 @@ class FairScheduler:
             else:
                 work[account(r)] += n
         n = sum((batch.extend_lens or [])[:npre])
-        pt, gt = cost(n, count)
+        pt, gt = cost(n, count, self.speculative)
         dt = pt+gt
         rate = dict(self.round.rate) if self.round else {}
         # Noncontended or native fallback: use the actual runnable shape.
