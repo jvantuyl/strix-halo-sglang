@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+"""Buffer-only file HiCache: Mamba state and per-pool side-state ownership.
+
+Trial-only (``SGLANG_BACKPORT_PROFILE=hicache-trial``).  Production images
+keep the upstream FULL/SWA fence and the native fsched guard; this script
+asserts both when the profile is production, so a mis-gated Dockerfile step
+fails the build instead of silently changing serving.
+
+At the pin the buffer-mode pipeline already stages/writes a node's KV plus
+SWA and KV-derived sidecars.  It is missing the recurrent (Mamba) state
+channel and the per-pool existence/belief bookkeeping that makes a KV hit
+without its side state invalid.  This patch:
+
+* lifts the buffer-only fence for MAMBA and charges the staged request and
+  node-copy slots at admission;
+* sizes the Mamba host staging in the oversize/budget gates so a full
+  recurrent pool cannot wedge the FIFO head;
+* feeds and consults one existence belief per written pool, so a KV belief
+  never suppresses a missing PLE/QSA/Mamba write;
+* restores Mamba with two copies (node slot + request slot) under the
+  upstream ownership/ack ordering, freeing redundant copies only at the H2D
+  ack and retaining staged state on a deferred/failed admission;
+* narrows fsched eligibility to requests whose storage I/O is complete and
+  whose recurrent reservation fits, without touching their cache estimate.
+
+Usage: python3 patch_hicache_disk.py [sglang-root]
+
+The pinned tree is at /sgl-workspace/sglang in the image; the default here is
+that path.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+
+def patch_file(path: Path, *replacements: tuple[str, str]) -> None:
+    text = path.read_text()
+    for old, new in replacements:
+        if old not in text:
+            raise SystemExit(f"anchor not found in {path}:\n{old[:400]}")
+        if text.count(old) != 1:
+            raise SystemExit(f"anchor is not unique in {path}:\n{old[:400]}")
+        text = text.replace(old, new, 1)
+    path.write_text(text)
+
+
+def insert_before(path: Path, anchor: str, body: str) -> None:
+    text = path.read_text()
+    if anchor not in text:
+        raise SystemExit(f"insert anchor not found in {path}:\n{anchor[:400]}")
+    if text.count(anchor) != 1:
+        raise SystemExit(f"insert anchor is not unique in {path}:\n{anchor[:400]}")
+    path.write_text(text.replace(anchor, body + anchor, 1))
+
+
+def patch_production(root: Path) -> None:
+    """Assert the production guards are intact; change nothing."""
+    cache = root / "python/sglang/srt/mem_cache/unified_radix_cache.py"
+    scheduler = root / "python/sglang/srt/managers/scheduler.py"
+    text = cache.read_text()
+    expected = "            supported = {ComponentType.FULL, ComponentType.SWA}"
+    if expected not in text:
+        raise SystemExit(
+            "production buffer-only fence changed unexpectedly in " f"{cache}"
+        )
+    if "ComponentType.MAMBA}" in text:
+        raise SystemExit(f"production tree unexpectedly admits Mamba: {cache}")
+    sched = scheduler.read_text()
+    if "and not self.enable_hierarchical_cache and not self.enable_hisparse" not in sched:
+        raise SystemExit(f"production fsched guard changed unexpectedly: {scheduler}")
+    if "_fsched_staged_eligible" in sched or "_fsched_eligible_waiting" in sched:
+        raise SystemExit(f"trial fsched exception leaked into production: {scheduler}")
+    print("hicache-disk: production profile guards intact; no trial changes applied")
+
+
+def patch_trial(root: Path) -> None:
+    src = root / "python/sglang/srt"
+
+    # ---- components/base.py: a component's part in a buffer load-back ----
+    base = src / "mem_cache/unified_cache/components/base.py"
+    patch_file(
+        base,
+        (
+            "from sglang.srt.mem_cache.hicache_storage import PoolTransfer, PoolTransferResult",
+            "from sglang.srt.mem_cache.hicache_storage import (\n"
+            "    PoolName,\n"
+            "    PoolTransfer,\n"
+            "    PoolTransferResult,\n"
+            ")",
+        ),
+        (
+            "@dataclasses.dataclass(frozen=True)\n"
+            "class PreparePrefetchResult:\n"
+            '    """Outcome of prepare_prefetch; default = the component takes no part."""\n',
+            "class BufferLoadBackContext:\n"
+            '    """A component\'s part in one buffer-mode load-back; the default has none.\n'
+            "\n"
+            "    ``load_xfers`` are H2D destinations beyond the staged transfers. After\n"
+            "    ``cc.load``, ``finalize_allocation`` commits or rolls back preparation;\n"
+            "    on success, ``get_insert_fields()`` supplies the node data for insert.\n"
+            "    ``get_redundant_device_slots()`` returns slots to free after the H2D ack.\n"
+            '    """\n'
+            "\n"
+            "    load_xfers: tuple[PoolTransfer, ...] = ()\n"
+            "\n"
+            "    def finalize_allocation(self, success: bool) -> None:\n"
+            '        """Commit or roll back after allocation; H2D may still be pending."""\n'
+            "        pass\n"
+            "\n"
+            "    def get_insert_fields(self) -> dict[str, Any]:\n"
+            "        return {}\n"
+            "\n"
+            "    def get_redundant_device_slots(\n"
+            "        self, insert_result: InsertResult\n"
+            "    ) -> list[tuple[PoolName, torch.Tensor]]:\n"
+            "        return []\n"
+            "\n"
+            "\n"
+            "@dataclasses.dataclass(frozen=True)\n"
+            "class PreparePrefetchResult:\n"
+            '    """Outcome of prepare_prefetch; default = the component takes no part."""\n',
+        ),
+        (
+            "    def build_hicache_transfers(\n",
+            "    def prepare_buffer_load_back(\n"
+            "        self, req: Req, staged: list[PoolTransfer]\n"
+            "    ) -> Optional[BufferLoadBackContext]:\n"
+            '        """Validate staged data and prepare this component\'s load-back context.\n'
+            "\n"
+            "        Return None on insufficient device capacity. Invalid staged data is\n"
+            "        an invariant violation, not a capacity failure.\n"
+            '        """\n'
+            "        return BufferLoadBackContext()\n"
+            "\n"
+            "    def build_hicache_transfers(\n",
+        ),
+    )
+
+    # ---- components/mamba.py: node copy + request copy, layer-gated ----
+    mamba = src / "mem_cache/unified_cache/components/mamba.py"
+    patch_file(
+        mamba,
+        (
+            "from sglang.srt.mem_cache.unified_cache.components.base import (\n"
+            "    CacheTransferPhase,",
+            "from sglang.srt.mem_cache.unified_cache.components.base import (\n"
+            "    BufferLoadBackContext,\n"
+            "    CacheTransferPhase,",
+        ),
+        (
+            "        dst = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
+            "        if dst is None:\n"
+            "            self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))\n"
+            "            dst = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
+            '            assert dst is not None, "Cannot alloc mamba for load_back"\n'
+            "        req.kv.mamba_pool_idx = dst[0]\n"
+            "        return PrepareLoadBackResult(allocated_mamba_slot=dst)\n",
+            "        dst = self._alloc_request_state_slot(req)\n"
+            '        assert dst is not None, "Cannot alloc mamba for load_back"\n'
+            "        return PrepareLoadBackResult(allocated_mamba_slot=dst)\n"
+            "\n"
+            "    def _alloc_request_state_slot(self, req: Req) -> Optional[torch.Tensor]:\n"
+            "        dst = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
+            "        if dst is None:\n"
+            "            self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))\n"
+            "            dst = self.cache.req_to_token_pool.mamba_allocator.alloc(1)\n"
+            "        if dst is not None:\n"
+            "            req.kv.mamba_pool_idx = dst[0]\n"
+            "        return dst\n",
+        ),
+        (
+            "    def prepare_prefetch(\n",
+            "    def prepare_buffer_load_back(\n"
+            "        self, req: Req, staged: list[PoolTransfer]\n"
+            "    ) -> Optional[BufferLoadBackContext]:\n"
+            "        node_copy = next((t for t in staged if t.name == PoolName.MAMBA), None)\n"
+            "        if node_copy is None:\n"
+            "            # No recurrent checkpoint came with this hit: a KV-only\n"
+            "            # prefix cannot be reused as state, so admission falls back.\n"
+            "            return None\n"
+            "        assert (\n"
+            "            node_copy.host_indices is not None\n"
+            "            and node_copy.host_indices.numel() == 1\n"
+            '        ), "Mamba buffer load-back requires one staged checkpoint"\n'
+            "        prep = PrepareLoadBackResult()\n"
+            "        if not req.kv.holds_mamba:\n"
+            "            dst = self._alloc_request_state_slot(req)\n"
+            "            if dst is None:\n"
+            "                return None\n"
+            "            prep = PrepareLoadBackResult(allocated_mamba_slot=dst)\n"
+            "        return _MambaBufferLoadBackContext(self, req, node_copy, prep)\n"
+            "\n"
+            "    def prepare_prefetch(\n",
+        ),
+    )
+    mamba.write_text(
+        mamba.read_text()
+        + '''
+
+class _MambaBufferLoadBackContext(BufferLoadBackContext):
+    """Loads the staged state into the published node's slot and, layer-gated,
+    into the request's own: a device CoW would run before the layer gate."""
+
+    def __init__(
+        self,
+        component: MambaComponent,
+        req: Req,
+        node_copy: PoolTransfer,
+        prep: PrepareLoadBackResult,
+    ):
+        self.component = component
+        self.req = req
+        self.node_copy = node_copy
+        self.prep = prep
+        self.load_xfers = (
+            PoolTransfer(
+                name=PoolName.MAMBA,
+                host_indices=node_copy.host_indices,
+                device_indices=req.kv.mamba_pool_idx.unsqueeze(0),
+            ),
+        )
+
+    def finalize_allocation(self, success: bool) -> None:
+        req = self.req
+        if not success:
+            self.component.finalize_load_back(req, self.prep, success=False)
+            return
+        # The H2D supersedes the replay cursor and the deferred CoW/clear.
+        req_to_token_pool = self.component.cache.req_to_token_pool
+        write_pos = req_to_token_pool.mamba_pool.replayssm_write_pos
+        if write_pos is not None:
+            slot = req.kv.mamba_pool_idx.unsqueeze(0)
+            write_pos[req_to_token_pool.translate_mamba_indices(slot)] = 0
+        req.kv.mamba_cow_src_index = None
+        req.kv.mamba_needs_clear = False
+
+    def get_insert_fields(self) -> dict[str, torch.Tensor]:
+        return {"mamba_value": self.node_copy.device_indices}
+
+    def get_redundant_device_slots(
+        self, insert_result: InsertResult
+    ) -> list[tuple[PoolName, torch.Tensor]]:
+        # A SWA-only repair can keep the tail's existing checkpoint.
+        if not insert_result.mamba_exist:
+            return []
+        return [(PoolName.MAMBA, self.node_copy.device_indices)]
+'''
+    )
+
+    # ---- storage_prefetch.py: plan carries the staged recurrent slot ----
+    plan = src / "mem_cache/storage_prefetch.py"
+    patch_file(
+        plan,
+        (
+            "    device_prefix_len: int\n    full_tokens: int\n    swa_tokens: int\n",
+            "    device_prefix_len: int\n    full_tokens: int\n    swa_tokens: int\n    mamba_slots: int = 0\n",
+        ),
+    )
+
+    # ---- pipeline.py ----
+    pipeline = src / "mem_cache/buffer_mode/pipeline.py"
+    patch_file(
+        pipeline,
+        (
+            "class _UnifiedBufferBackupEntry(msgspec.Struct):\n"
+            '    """A buffer-mode backup after its D2H launch: intent + staging slots.\n'
+            "\n"
+            "    ``host_indices`` are FULL-pool staging slots; ``aux_xfers`` carry the\n"
+            "    staged aux-pool slots (e.g. the SWA window). All are freed at the\n"
+            "    storage-write ack — host memory is never retained as a cache tier.\n"
+            '    """\n'
+            "\n"
+            "    intent: _UnifiedBackupIntent\n"
+            "    host_indices: torch.Tensor\n"
+            "    aux_xfers: list[PoolTransfer]\n"
+            "    lock_params: DecLockRefParams\n",
+            "class _UnifiedBufferBackupEntry(msgspec.Struct):\n"
+            '    """A buffer-mode backup after its D2H launch: intent + staging slots.\n'
+            "\n"
+            "    ``host_indices`` are FULL-pool staging slots; ``aux_xfers`` carry the\n"
+            "    staged aux-pool slots (e.g. the SWA window). All are freed at the\n"
+            "    storage-write ack — host memory is never retained as a cache tier.\n"
+            "    ``keys_by_pool``/``storage_xfers`` are the per-pool storage record:\n"
+            "    each written pool gets its own existence belief at the storage ack.\n"
+            '    """\n'
+            "\n"
+            "    intent: _UnifiedBackupIntent\n"
+            "    host_indices: torch.Tensor\n"
+            "    aux_xfers: list[PoolTransfer]\n"
+            "    lock_params: DecLockRefParams\n"
+            "    keys_by_pool: Optional[dict[str, list[str]]] = None\n"
+            "    storage_xfers: Optional[list[PoolTransfer]] = None\n",
+        ),
+        (
+            "        # Admission cover: beliefs plus content past its D2H launch. The\n"
+            "        # launched cover keeps republished content (fill inserts under new\n"
+            "        # node ids) from re-writing while the original write drains.\n"
+            "        if self._cache.storage_existence_cache.covers_all(\n"
+            "            PoolName.KV,\n"
+            "            snapshot.hash_values,\n"
+            "            extra_cover=self.inflight_backup_hashes,\n"
+            "        ):\n"
+            "            return\n"
+            "        intent_tokens = len(snapshot.hash_values) * self._cache.page_size\n",
+            "        # Admission cover is per pool: a KV hit whose recurrent, SWA or\n"
+            "        # sidecar state is missing is not a complete backup, and skipping\n"
+            "        # it would leave a permanent side-state hole behind a KV belief.\n"
+            "        pool_keys = self._backup_pool_keys(snapshot)\n"
+            "        covered_pools = {\n"
+            "            pool\n"
+            "            for pool, keys in pool_keys.items()\n"
+            "            if self._backup_pool_covered(pool, keys)\n"
+            "        }\n"
+            "        if len(covered_pools) == len(pool_keys):\n"
+            "            return\n"
+            "        # The launch stages the whole KV span plus aux state even when only\n"
+            "        # a sidecar belief is missing, so the backlog is the full span.\n"
+            "        intent_tokens = len(snapshot.hash_values) * self._cache.page_size\n",
+        ),
+        (
+            "    def _build_aux_staging_transfers(\n",
+            "    def _backup_pool_keys(\n"
+            "        self, snapshot: BufferBackupSnapshot\n"
+            "    ) -> dict[str, list[str]]:\n"
+            '        """Every pool this node would write, keyed by its page hashes.\n'
+            "\n"
+            "        The pin only tracked KV. A node can become KV-covered while its\n"
+            "        recurrent/PLE/QSA write was dropped, so the cover gate must ask\n"
+            "        each required pool separately.\n"
+            '        """\n'
+            "        cache = self._cache\n"
+            "        pools: dict[str, list[str]] = {\n"
+            "            PoolName.KV: list(snapshot.hash_values)\n"
+            "        }\n"
+            "        for ct in cache.tree_components:\n"
+            "            if ct == ComponentType.FULL:\n"
+            "                continue\n"
+            "            xfers = cache.tree_core.build_hicache_transfers(\n"
+            "                ct, snapshot.node_id, CacheTransferPhase.BACKUP_HOST\n"
+            "            )\n"
+            "            for xfer in xfers or ():\n"
+            "                if xfer.name == PoolName.KV or xfer.device_indices is None:\n"
+            "                    continue\n"
+            "                entry = cache.cache_controller.mem_pool_host.entry_map.get(\n"
+            "                    xfer.name\n"
+            "                )\n"
+            "                page_size = (\n"
+            "                    entry.host_pool.page_size if entry is not None else 1\n"
+            "                )\n"
+            "                num_pages = len(xfer.device_indices) // page_size\n"
+            "                if num_pages > 0:\n"
+            "                    pools[xfer.name] = list(snapshot.hash_values[-num_pages:])\n"
+            "        for spec in cache.sidecar_pool_specs:\n"
+            "            source = pools.get(spec.indices_from_pool)\n"
+            "            if source:\n"
+            "                pools[spec.pool_name] = list(source)\n"
+            "        return pools\n"
+            "\n"
+            "    def _backup_pool_covered(self, pool: str, keys: list[str]) -> bool:\n"
+            "        return self._cache.storage_existence_cache.covers_all(\n"
+            "            pool, keys, extra_cover=self.inflight_backup_hashes\n"
+            "        )\n"
+            "\n"
+            "    def _build_aux_staging_transfers(\n",
+        ),
+        (
+            "        transfers: list[PoolTransfer] = []\n"
+            "        if ComponentType.SWA in self._cache.components:\n"
+            "            current = (\n"
+            "                comp_xfers.get(ComponentType.SWA)\n"
+            "                if comp_xfers is not None\n"
+            "                else self._cache.tree_core.build_hicache_transfers(\n"
+            "                    ComponentType.SWA,\n"
+            "                    node_id,\n"
+            "                    CacheTransferPhase.BACKUP_HOST,\n"
+            "                )\n"
+            "            )\n"
+            "            for transfer in current or ():\n"
+            "                if transfer.device_indices is None:\n"
+            "                    continue\n"
+            "                num_pages = len(transfer.device_indices) // self._cache.page_size\n"
+            "                if num_pages > 0:\n"
+            "                    transfers.append(\n"
+            "                        PoolTransfer(\n"
+            "                            name=PoolName.SWA,\n"
+            "                            keys=hash_values[-num_pages:],\n"
+            "                            hit_policy=PoolHitPolicy.TRAILING_PAGES,\n"
+            "                        )\n"
+            "                    )\n"
+            "        return transfers\n",
+            "        transfers: list[PoolTransfer] = []\n"
+            "        cache = self._cache\n"
+            "        for ct in cache.tree_components:\n"
+            "            if ct == ComponentType.FULL:\n"
+            "                continue\n"
+            "            current = (\n"
+            "                comp_xfers.get(ct)\n"
+            "                if comp_xfers is not None\n"
+            "                else cache.tree_core.build_hicache_transfers(\n"
+            "                    ct, node_id, CacheTransferPhase.BACKUP_HOST\n"
+            "                )\n"
+            "            )\n"
+            "            for transfer in current or ():\n"
+            "                if transfer.device_indices is None:\n"
+            "                    continue\n"
+            "                entry = cache.cache_controller.mem_pool_host.entry_map.get(\n"
+            "                    transfer.name\n"
+            "                )\n"
+            "                page_size = (\n"
+            "                    entry.host_pool.page_size if entry is not None else cache.page_size\n"
+            "                )\n"
+            "                num_pages = len(transfer.device_indices) // page_size\n"
+            "                if num_pages > 0:\n"
+            "                    transfers.append(\n"
+            "                        PoolTransfer(\n"
+            "                            name=transfer.name,\n"
+            "                            keys=hash_values[-num_pages:],\n"
+            "                            hit_policy=PoolHitPolicy.TRAILING_PAGES,\n"
+            "                        )\n"
+            "                    )\n"
+            "        return transfers\n",
+        ),
+    )
+
+    # finish_backup_ack: record the per-pool key spans with the entry.
+    patch_file(
+        pipeline,
+        (
+            "        storage_xfers: list[PoolTransfer] = []\n"
+            "        storage_sources = {\n"
+            "            PoolName.KV: PoolTransfer(\n"
+            "                name=PoolName.KV,\n"
+            "                host_indices=entry.host_indices,\n"
+            "                keys=snapshot.hash_values,\n"
+            "            )\n"
+            "        }\n",
+            "        storage_xfers: list[PoolTransfer] = []\n"
+            "        keys_by_pool: dict[str, list[str]] = {\n"
+            "            PoolName.KV: list(snapshot.hash_values)\n"
+            "        }\n"
+            "        storage_sources = {\n"
+            "            PoolName.KV: PoolTransfer(\n"
+            "                name=PoolName.KV,\n"
+            "                host_indices=entry.host_indices,\n"
+            "                keys=snapshot.hash_values,\n"
+            "            )\n"
+            "        }\n",
+        ),
+        (
+            "            storage_xfers.append(transfer)\n"
+            "            storage_sources.setdefault(staged.name, transfer)\n",
+            "            storage_xfers.append(transfer)\n"
+            "            keys_by_pool[transfer.name] = list(keys)\n"
+            "            storage_sources.setdefault(staged.name, transfer)\n",
+        ),
+        (
+            "            storage_xfers.append(\n"
+            "                PoolTransfer(\n"
+            "                    name=staged.name,\n"
+            "                    keys=source.keys,\n"
+            "                    hit_policy=staged.hit_policy,\n"
+            "                    indices_from_pool=staged.indices_from_pool,\n"
+            "                )\n"
+            "            )\n"
+            "        operation_id = self._cache.cache_controller.write_storage(\n",
+            "            storage_xfers.append(\n"
+            "                PoolTransfer(\n"
+            "                    name=staged.name,\n"
+            "                    keys=source.keys,\n"
+            "                    hit_policy=staged.hit_policy,\n"
+            "                    indices_from_pool=staged.indices_from_pool,\n"
+            "                )\n"
+            "            )\n"
+            "            keys_by_pool[staged.name] = list(source.keys)\n"
+            "        entry.keys_by_pool = keys_by_pool\n"
+            "        entry.storage_xfers = storage_xfers\n"
+            "        operation_id = self._cache.cache_controller.write_storage(\n",
+        ),
+        (
+            "        intent = entry.intent\n"
+            "        snapshot = intent.snapshot\n"
+            "        self._cache.storage_existence_cache.add(PoolName.KV, snapshot.hash_values)\n",
+            "        intent = entry.intent\n"
+            "        snapshot = intent.snapshot\n"
+            "        beliefs = self._cache.storage_existence_cache\n"
+            "        if entry.keys_by_pool:\n"
+            "            for pool, keys in entry.keys_by_pool.items():\n"
+            "                beliefs.add(pool, keys)\n"
+            "        else:\n"
+            "            beliefs.add(PoolName.KV, snapshot.hash_values)\n",
+        ),
+    )
+
+    # stage_completed_prefetch: the fetch is evidence for every pool it
+    # delivered, not only KV.
+    patch_file(
+        pipeline,
+        (
+            "        cache.storage_existence_cache.add(PoolName.KV, list(staged_hashes))\n"
+            "        occupied_tokens = self._occupied_span(host_indices)\n",
+            "        beliefs = cache.storage_existence_cache\n"
+            "        beliefs.add(PoolName.KV, list(staged_hashes))\n"
+            "        for transfer in aux_xfers:\n"
+            "            if transfer.indices_from_pool == PoolName.KV:\n"
+            "                beliefs.add(transfer.name, list(staged_hashes))\n"
+            "            elif transfer.keys:\n"
+            "                beliefs.add(transfer.name, list(transfer.keys))\n"
+            "        occupied_tokens = self._occupied_span(host_indices)\n",
+        ),
+    )
+
+    # prepare_staged_prefetch: surface the staged recurrent slot.
+    patch_file(
+        pipeline,
+        (
+            "        if full_tokens == 0 and swa_tokens == 0:\n"
+            "            self._resolve_device_covered(req, f)\n"
+            "            return True\n"
+            "        req.host_hit_length = full_tokens\n"
+            "        req.swa_host_hit_length = swa_tokens\n",
+            "        mamba_slots = sum(\n"
+            "            len(t.host_indices)\n"
+            "            for t in f.aux_xfers\n"
+            "            if t.name == PoolName.MAMBA and t.host_indices is not None\n"
+            "        )\n"
+            "        if full_tokens == 0 and swa_tokens == 0 and mamba_slots == 0:\n"
+            "            self._resolve_device_covered(req, f)\n"
+            "            return True\n"
+            "        req.host_hit_length = full_tokens\n"
+            "        req.swa_host_hit_length = swa_tokens\n"
+            "        req.mamba_host_hit_length = mamba_slots\n",
+        ),
+        (
+            "        req.staged_prefetch_plan = StagedPrefetchPlan(\n"
+            "            f.operation_id, key, matched_len, full_tokens, swa_tokens\n"
+            "        )\n",
+            "        req.staged_prefetch_plan = StagedPrefetchPlan(\n"
+            "            f.operation_id, key, matched_len, full_tokens, swa_tokens, mamba_slots\n"
+            "        )\n",
+        ),
+        (
+            "        req.host_hit_length = 0\n"
+            "        req.swa_host_hit_length = 0\n"
+            "        self._clear_storage_hit(req)\n",
+            "        req.host_hit_length = 0\n"
+            "        req.swa_host_hit_length = 0\n"
+            "        req.mamba_host_hit_length = 0\n"
+            "        self._clear_storage_hit(req)\n",
+        ),
+        (
+            "        req.storage_hit_length = 0\n"
+            "        req.storage_hit_start = None\n"
+            "        req.host_hit_is_storage = False\n",
+            "        req.storage_hit_length = 0\n"
+            "        req.storage_hit_start = None\n"
+            "        req.host_hit_is_storage = False\n"
+            "        req.mamba_host_hit_length = 0\n",
+        ),
+    )
+
+    # defer_staged_admission + component contexts in init_load_back.
+    insert_before(
+        pipeline,
+        "    def init_load_back(\n",
+        '''    def defer_staged_admission(self, req: Req, pool: str) -> None:
+        """Retain staging for a bounded number of capacity retries.
+
+        The scheduler marks this request as deferred for the current pass so
+        unrelated candidates can still be considered; no budget is charged
+        and the cache estimate is left untouched.
+        """
+        request = req.cache_request_handle
+        f = self.staged_prefetches.get(request)
+        if f is None:
+            return
+        req._staged_admission_deferred = True
+        cache = self._cache
+        defers = self._staged_admission_defers.get(request, 0) + 1
+        self._staged_admission_defers[request] = defers
+        cache._log_storage_prefetch_deferred(f.num_tokens, "device_capacity")
+        if defers < self.max_staged_admission_defers:
+            logger.warning(
+                "HiCache staged prefetch deferred at admission req=%s "
+                "reason=device_capacity pool=%s tokens=%d defers=%d",
+                req.rid,
+                pool,
+                f.num_tokens,
+                defers,
+            )
+            return
+        # Still unmaterializable: drop the hold so the admission loop stops
+        # breaking on this request, which recomputes on its next pass.
+        logger.warning(
+            "HiCache staged prefetch dropped after %d device_capacity "
+            "deferrals req=%s pool=%s tokens=%d",
+            defers,
+            req.rid,
+            pool,
+            f.num_tokens,
+        )
+        self.release_staged_hold(request, reason="device_capacity")
+        req.staged_prefetch_plan = None
+        req.host_hit_length = 0
+        req.swa_host_hit_length = 0
+        req.mamba_host_hit_length = 0
+        self._clear_storage_hit(req)
+
+''',
+    )
+
+    patch_file(
+        pipeline,
+        (
+            "        assert (req.host_hit_length, req.swa_host_hit_length) == (\n"
+            "            plan.full_tokens,\n"
+            "            plan.swa_tokens,\n"
+            "        ), f\"staged load-back budget changed for {req.rid}\"\n"
+            "\n"
+            "        def _defer_for_capacity(pool: str) -> None:\n"
+            "            defers = self._staged_admission_defers.get(request, 0) + 1\n"
+            "            self._staged_admission_defers[request] = defers\n"
+            "            cache._log_storage_prefetch_deferred(f.num_tokens, \"device_capacity\")\n"
+            "            if defers < self.max_staged_admission_defers:\n"
+            "                logger.warning(\n"
+            "                    \"HiCache staged prefetch deferred at admission req=%s \"\n"
+            "                    \"reason=device_capacity pool=%s tokens=%d defers=%d\",\n"
+            "                    req.rid,\n"
+            "                    pool,\n"
+            "                    f.num_tokens,\n"
+            "                    defers,\n"
+            "                )\n"
+            "                return\n"
+            "            # Still unmaterializable: drop the hold so the admission loop stops\n"
+            "            # breaking on this request, which recomputes on its next pass.\n"
+            "            logger.warning(\n"
+            "                \"HiCache staged prefetch dropped after %d device_capacity \"\n"
+            "                \"deferrals req=%s pool=%s tokens=%d\",\n"
+            "                defers,\n"
+            "                req.rid,\n"
+            "                pool,\n"
+            "                f.num_tokens,\n"
+            "            )\n"
+            "            self.release_staged_hold(request, reason=\"device_capacity\")\n"
+            "            req.staged_prefetch_plan = None\n",
+            "        assert (\n"
+            "            req.host_hit_length,\n"
+            "            req.swa_host_hit_length,\n"
+            "            req.mamba_host_hit_length,\n"
+            "        ) == (\n"
+            "            plan.full_tokens,\n"
+            "            plan.swa_tokens,\n"
+            "            plan.mamba_slots,\n"
+            "        ), f\"staged load-back budget changed for {req.rid}\"\n",
+        ),
+        (
+            "            if avail < load_tokens:\n"
+            "                return _defer_for_capacity(\"full\")\n",
+            "            if avail < load_tokens:\n"
+            "                return self.defer_staged_admission(req, \"full\")\n",
+        ),
+    )
+
+    patch_file(
+        pipeline,
+        (
+            "        device_indices = cc.load(\n"
+            "            host_indices=f.host_indices[trim_tokens:],\n"
+            "            node_id=load_back_id,\n"
+            "            extra_pools=load_xfers or None,\n"
+            "        )\n"
+            "        if device_indices is None:\n"
+            "            # load() allocates all pools atomically before queueing H2D, so the\n"
+            "            # staged host buffers remain reusable after either pool is short.\n"
+            "            return _defer_for_capacity(\"full_or_aux\")\n",
+            "        component_load_contexts = []\n"
+            "        for component in cache.components.values():\n"
+            "            load_context = component.prepare_buffer_load_back(req, f.aux_xfers)\n"
+            "            if load_context is None:\n"
+            "                for previous in component_load_contexts:\n"
+            "                    previous.finalize_allocation(success=False)\n"
+            "                return self.defer_staged_admission(\n"
+            "                    req, component.component_type.name.lower()\n"
+            "                )\n"
+            "            component_load_contexts.append(load_context)\n"
+            "            # Not staging, so these stay out of the aux_xfers the ack frees.\n"
+            "            load_xfers.extend(load_context.load_xfers)\n"
+            "        device_indices = cc.load(\n"
+            "            host_indices=f.host_indices[trim_tokens:],\n"
+            "            node_id=load_back_id,\n"
+            "            extra_pools=load_xfers or None,\n"
+            "        )\n"
+            "        for load_context in component_load_contexts:\n"
+            "            load_context.finalize_allocation(success=device_indices is not None)\n"
+            "        if device_indices is None:\n"
+            "            # load() allocates all pools atomically before queueing H2D, so the\n"
+            "            # staged host buffers remain reusable after either pool is short.\n"
+            "            return self.defer_staged_admission(req, \"full_or_aux\")\n",
+        ),
+        (
+            "        insert_result = cache.insert(\n"
+            "            InsertParams(\n"
+            "                key=key,\n"
+            "                value=torch.cat([req.prefix_indices, device_indices]),\n"
+            "                prev_prefix_len=splice_base,\n"
+            "                swa_evicted_seqlen=(span_end - staged_swa) if staged_swa else 0,\n"
+            "            )\n"
+            "        )\n",
+            "        insert_fields = {}\n"
+            "        for load_context in component_load_contexts:\n"
+            "            insert_fields.update(load_context.get_insert_fields())\n"
+            "        insert_result = cache.insert(\n"
+            "            InsertParams(\n"
+            "                key=key,\n"
+            "                value=torch.cat([req.prefix_indices, device_indices]),\n"
+            "                prev_prefix_len=splice_base,\n"
+            "                swa_evicted_seqlen=(span_end - staged_swa) if staged_swa else 0,\n"
+            "                **insert_fields,\n"
+            "            )\n"
+            "        )\n"
+            "        for load_context in component_load_contexts:\n"
+            "            aux_device_releases.extend(\n"
+            "                load_context.get_redundant_device_slots(insert_result)\n"
+            "            )\n",
+        ),
+    )
+
+    # ---- unified_radix_cache.py: lift the trial fence ----
+    cache = src / "mem_cache/unified_radix_cache.py"
+    patch_file(
+        cache,
+        (
+            "        if self.host_memory_mode == \"buffer_only\":\n"
+            "            # TODO(Jialin): Extend buffer-only state handoff to Mamba in a\n"
+            "            # follow-up to #34798 and #35769.\n"
+            "            # FULL and FULL+SWA only: Mamba has no state-handoff channel on\n"
+            "            # the admission-time load-back read path and is not layer-gated.\n"
+            "            # Lifting the fence also needs the admission charge: a staged\n"
+            "            # state slot is request-pinned at consumption and must ride\n"
+            "            # req.mamba_host_hit_length the way the SWA window does.\n"
+            "            supported = {ComponentType.FULL, ComponentType.SWA}\n",
+            "        if self.host_memory_mode == \"buffer_only\":\n"
+            "            # Trial profile only (the Dockerfile step is gated): the buffer\n"
+            "            # load-back carries the recurrent checkpoint through a\n"
+            "            # component context, and admission charges the request and\n"
+            "            # node-copy slots via req.mamba_host_hit_length.\n"
+            "            supported = {ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA}\n",
+        ),
+    )
+
+    # ---- schedule_policy.py: charge the staged recurrent slot ----
+    policy = src / "managers/schedule_policy.py"
+    patch_file(
+        policy,
+        (
+            "    def _mamba_gap_budget_for_req(self, req: Req) -> int:\n"
+            '        """Shared-gap reservation (full-token-equivalents) for a request\'s new\n'
+            "        mamba state. Charged only on the SHARED Mamba pool (`_mamba_slot_cost > 0`)\n"
+            "        and only when the req has no state yet (`mamba_pool_idx is None`, mirroring\n"
+            "        `HybridReqToTokenPool.alloc`); 0 keeps baseline / SWA / non-Mamba unchanged.\n"
+            "\n"
+            "        Conservative by design (`_mamba_slot_cost` rounds UP). Does NOT reserve\n"
+            "        radix COW headroom or locked-but-evictable bytes — that residual is\n"
+            "        backstopped by the fail-loud RuntimeError in `alloc_req_slots`. FIXME: if\n"
+            "        over-admission crashes under pressure, make this more conservative (e.g.\n"
+            "        multiply by `MAMBA_STATE_PER_REQ_PREFIX_CACHE`).\"\"\"\n"
+            "        if self._mamba_slot_cost and not req.kv.holds_mamba:\n"
+            "            return self._mamba_slot_cost\n"
+            "        return 0\n",
+            "    def _mamba_gap_budget_for_req(\n"
+            "        self, req: Req, *, include_host_hit: bool = False\n"
+            "    ) -> int:\n"
+            '        """Reserve full-token equivalents for shared-pool Mamba state slots.\n'
+            "\n"
+            "        Admission includes the host checkpoint before load-back binds the\n"
+            "        request slot. Continuing chunks only need the request-state budget;\n"
+            "        their host-hit metadata may still describe an already consumed hit.\n"
+            "        Tracking buffers and radix CoW headroom are not included here.\n"
+            '        """\n'
+            "        if not self._mamba_slot_cost:\n"
+            "            return 0\n"
+            "        slots = int(not req.kv.holds_mamba)\n"
+            "        if include_host_hit:\n"
+            "            slots += int(getattr(req, \"mamba_host_hit_length\", 0))\n"
+            "        return slots * self._mamba_slot_cost\n",
+        ),
+        (
+            "        # The new mamba slot also consumes one mamba-recoverable slot (gated\n"
+            "        # separately so full_evictable can't cover it — see __init__).\n"
+            "        if mamba_gap_reserve and self.rem_mamba_slots is not None:\n"
+            "            self.rem_mamba_slots -= 1\n",
+            "        # Debit every reserved state slot, including the load-back checkpoint.\n"
+            "        if mamba_gap_reserve and self.rem_mamba_slots is not None:\n"
+            "            self.rem_mamba_slots -= mamba_gap_reserve // self._mamba_slot_cost\n",
+        ),
+        (
+            "        # Shared Mamba pool: fold the new mamba state's shared-gap cost into\n"
+            "        # `total_tokens` so both `rem_total_tokens` gates reflect the joint budget.\n"
+            "        # Read before `init_load_back` binds `req.mamba_pool_idx` — after that\n"
+            "        # this returns 0, so the debit sites below reuse the value.\n"
+            "        mamba_gap_reserve = self._mamba_gap_budget_for_req(req)\n"
+            "        total_tokens += mamba_gap_reserve\n",
+            "        # Reserve request and load-back state slots before init_load_back binds\n"
+            "        # the request slot. Reuse this reservation when committing admission.\n"
+            "        mamba_gap_reserve = self._mamba_gap_budget_for_req(\n"
+            "            req, include_host_hit=True\n"
+            "        )\n"
+            "        total_tokens += mamba_gap_reserve\n"
+            "        if self.rem_mamba_slots is not None:\n"
+            "            required_mamba_slots = mamba_gap_reserve // self._mamba_slot_cost\n"
+            "            if required_mamba_slots > self.rem_mamba_slots:\n"
+            "                pipeline = getattr(self.tree_cache, \"buffer_pipeline\", None)\n"
+            "                if pipeline is not None:\n"
+            "                    pipeline.defer_staged_admission(req, \"mamba\")\n"
+            "                return AddReqResult.NO_TOKEN\n",
+        ),
+    )
+
+    # ---- scheduler.py: narrow trial fsched exception ----
+    scheduler = src / "managers/scheduler.py"
+    patch_file(
+        scheduler,
+        (
+            "                and not self.enable_priority_scheduling and not self.enable_lora\n"
+            "                and not self.enable_hierarchical_cache and not self.enable_hisparse\n",
+            "                and not self.enable_priority_scheduling and not self.enable_lora\n"
+            "                and not (\n"
+            "                    self.enable_hierarchical_cache\n"
+            "                    and not (\n"
+            "                        get_memory().hicache_host_memory_mode == \"buffer_only\"\n"
+            "                        and get_memory().hicache_storage_backend == \"file\"\n"
+            "                    )\n"
+            "                )\n"
+            "                and not self.enable_hisparse\n",
+        ),
+        (
+            "                fifo = sorted(self.waiting_queue, key=lambda r: r.time_stats.wait_queue_entry_time)\n"
+            "                slots = self.get_num_allocatable_reqs(running_bs, running_batch=running_batch)\n"
+            "                name, candidate_queue, fsched_chunk_limit = self.fsched.plan(\n"
+            "                    fifo, self.chunked_req, running_batch.reqs, slots)\n",
+            "                fifo = self._fsched_eligible_waiting(\n"
+            "                    sorted(\n"
+            "                        self.waiting_queue,\n"
+            "                        key=lambda r: r.time_stats.wait_queue_entry_time,\n"
+            "                    )\n"
+            "                )\n"
+            "                slots = self.get_num_allocatable_reqs(running_bs, running_batch=running_batch)\n"
+            "                name, candidate_queue, fsched_chunk_limit = self.fsched.plan(\n"
+            "                    fifo, self.chunked_req, running_batch.reqs, slots)\n",
+        ),
+        (
+            "            if res != AddReqResult.CONTINUE:\n"
+            "                if res == AddReqResult.NO_TOKEN:\n",
+            "            if res != AddReqResult.CONTINUE:\n"
+            "                staged_defer = bool(getattr(req, \"_staged_admission_deferred\", False))\n"
+            "                req._staged_admission_deferred = False\n"
+            "                if res == AddReqResult.NO_TOKEN and not staged_defer:\n",
+        ),
+        (
+            "                        self.tree_cache.req_to_token_pool.mamba_allocator.free(\n"
+            "                            req.kv.mamba_pool_idx.unsqueeze(-1)\n"
+            "                        )\n"
+            "                        req.kv.mamba_pool_idx = None\n"
+            "                break\n",
+            "                        self.tree_cache.req_to_token_pool.mamba_allocator.free(\n"
+            "                            req.kv.mamba_pool_idx.unsqueeze(-1)\n"
+            "                        )\n"
+            "                        req.kv.mamba_pool_idx = None\n"
+            "                if (\n"
+            "                    staged_defer\n"
+            "                    and not added\n"
+            "                    and buffer_pipeline is not None\n"
+            "                    and self.fsched is not None\n"
+            "                ):\n"
+            "                    # Temporary I/O or recurrent pressure: leave this\n"
+            "                    # candidate staging in place and keep scanning.\n"
+            "                    continue\n"
+            "                break\n",
+        ),
+        (
+            "    def retire_unadmitted_request(self, req: Req) -> None:\n",
+            "    def _fsched_staged_eligible(self, req: Req) -> bool:\n"
+            '        """Narrow fsched eligibility for the audited buffer-only trial.\n'
+            "\n"
+            "        Pending storage I/O and a recurrent reservation that does not fit the\n"
+            "        pool leave the request out of this auction; it keeps its queue\n"
+            "        position and cache estimate and is reconsidered next tick.\n"
+            '        """\n'
+            "        if self.fsched is None:\n"
+            "            return True\n"
+            "        if self.enable_hicache_storage:\n"
+            "            has_pending = getattr(\n"
+            "                self.tree_cache, \"has_ongoing_prefetch\", None\n"
+            "            )\n"
+            "            if has_pending is not None and has_pending(req.cache_request_handle):\n"
+            "                return False\n"
+            "        allocator = getattr(self.req_to_token_pool, \"mamba_allocator\", None)\n"
+            "        if allocator is None:\n"
+            "            return True\n"
+            "        available = allocator.schedulable_available_size()\n"
+            "        if self.tree_cache.supports_mamba():\n"
+            "            available += self.tree_cache.mamba_evictable_size()\n"
+            "        if req.kv.holds_mamba:\n"
+            "            # A continuing chunk already owns its request slot; its\n"
+            "            # host-hit metadata may describe a consumed checkpoint.\n"
+            "            return True\n"
+            "        needed = 1 + int(getattr(req, \"mamba_host_hit_length\", 0))\n"
+            "        return needed <= available\n"
+            "\n"
+            "    def _fsched_eligible_waiting(self, waiting):\n"
+            "        if self.fsched is None:\n"
+            "            return waiting\n"
+            "        return [req for req in waiting if self._fsched_staged_eligible(req)]\n"
+            "\n"
+            "    def retire_unadmitted_request(self, req: Req) -> None:\n",
+        ),
+    )
+
+
+def main() -> int:
+    root = Path(sys.argv[1] if len(sys.argv) > 1 else "/sgl-workspace/sglang")
+    if not (root / "python/sglang/srt/mem_cache/buffer_mode/pipeline.py").is_file():
+        raise SystemExit(f"not an SGLang tree: {root}")
+    profile = os.environ.get("SGLANG_BACKPORT_PROFILE", "production")
+    if profile == "production":
+        patch_production(root)
+        return 0
+    if profile != "hicache-trial":
+        raise SystemExit(f"unknown SGLANG_BACKPORT_PROFILE: {profile!r}")
+    patch_trial(root)
+    print("hicache-disk: trial buffer-only Mamba/side-state changes applied")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

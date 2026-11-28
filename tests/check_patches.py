@@ -18,6 +18,14 @@ no GPU and no 50 GB image build:
      pyproject_other.toml still has the dependency groups the install flattens.
 
 Run locally with: python3 tests/check_patches.py
+
+The trial build profile replays the same steps with its restore pair:
+
+    TMPDIR=/var/tmp SGLANG_BACKPORT_PROFILE=hicache-trial \\
+        python3 tests/check_patches.py --test-hicache-disk
+
+``--test-hicache-disk`` runs the focused buffer-only file-backend and
+fsched eligibility/ownership checks against the replayed trial tree.
 """
 from __future__ import annotations
 
@@ -222,6 +230,27 @@ def check_pinned_tree(src: Path, steps: list[tuple[str, str]]) -> int:
         check("PLE hotset eviction regressions", result.returncode == 0)
 
     profile = os.environ.get("SGLANG_BACKPORT_PROFILE", "production")
+    if "--test-hicache-disk" in sys.argv:
+        if profile != "hicache-trial":
+            check(
+                "--test-hicache-disk replays the trial profile",
+                False,
+                "set SGLANG_BACKPORT_PROFILE=hicache-trial",
+            )
+        else:
+            # Focused CPU gate for the buffer-only disk lifecycle (patch 66).
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tests/check_hicache_disk.py"),
+                    str(src),
+                ]
+            )
+            check(
+                "buffer-only disk lifecycle (real file backend, eligibility/ownership)",
+                result.returncode == 0,
+            )
+
     check("Dockerfile defaults to the production backport profile",
           arg_default("SGLANG_BACKPORT_PROFILE") == "production")
     for path in ("test/registered/unit/mem_cache/test_hicache_mamba_slot_side_states.py",

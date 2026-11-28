@@ -1,0 +1,65 @@
+# 66. Buffer-only disk lifecycle for recurrent and side-state pages
+
+Trial profile only (`SGLANG_BACKPORT_PROFILE=hicache-trial` with
+`--hicache-host-memory-mode buffer_only` and
+`--hicache-storage-backend file`). The production image runs the same
+Dockerfile step and changes nothing: [patch_hicache_disk.py](patch_hicache_disk.py)
+asserts the production buffer-only fence admits only FULL and FULL+SWA, that
+the fsched guard still refuses HiCache, and that no trial exception leaked.
+
+The pin's buffer pipeline already staged SWA windows and sidecars, but four
+pieces needed for a Mamba hybrid prefix were missing:
+
+1. **Per-pool write/ack beliefs.** Admission skipped a backup if the KV pages
+   were believed present, so a node whose recurrent/PLE/QSA write had been
+   dropped stayed a permanent side-state hole behind a KV belief. Every pool
+   the node would write is now keyed (`_backup_pool_keys`) and the gate asks
+   each pool separately; the storage ack records one belief per pool
+   (`keys_by_pool`). Aux staging sizing iterates all non-FULL components
+   instead of SWA alone, using each pool's own page size.
+2. **Recurrent load-back.** `MambaComponent.prepare_buffer_load_back` validates
+   the single staged checkpoint, allocates the request's state slot through
+   `_alloc_request_state_slot` (the old `prepare_load_back` body), and returns
+   a `BufferLoadBackContext` that queues an H2D into that slot next to
+   `cc.load`'s node copy. On failure it frees the request slot; on success it
+   zeroes the replay cursor and clears the deferred CoW/clear. The insert
+   publishes the node copy as `mamba_value`; a node copy the insert reports as
+   redundant is freed at the fill ack. `BufferLoadBackContext` lives on
+   `TreeComponent`, so other components (SWA today) keep their no-op default.
+3. **Admission charge.** A staged hit now rides `StagedPrefetchPlan.mamba_slots`
+   and `req.mamba_host_hit_length`; `init_load_back` asserts all three lengths
+   against the plan. `PrefillAdder` reserves `1 + mamba_host_hit_length` slots
+   at admission and charges them through `_update_prefill_budget`, which also
+   decrements `rem_mamba_slots`. A continuing chunk already owns its slot, so
+   its chunk path charges only an unconsumed host hit (normally zero), not the
+   slot again.
+4. **Narrow fsched eligibility.** The guard is lifted only for the
+   `buffer_only` + `file` pair, and even there the auction sees only requests
+   without pending storage I/O whose recurrent reservation fits the
+   schedulable pool. A deferred candidate is skipped with `continue` (not
+   `break`), so temporary I/O or slot pressure never stalls unrelated runnable
+   requests. `defer_staged_admission` keeps the staged hold for a bounded
+   number of retries, charges nothing while deferred, then drops the hold,
+   clears the plan and every charged field, and recomputes from scratch.
+
+The CPU gate replays both profiles:
+
+```sh
+TMPDIR=/var/tmp python3 tests/check_patches.py
+TMPDIR=/var/tmp SGLANG_BACKPORT_PROFILE=hicache-trial \
+    python3 tests/check_patches.py --test-hicache-disk
+```
+
+The focused test ([check_hicache_disk.py](../tests/check_hicache_disk.py)) runs
+the real `HiCacheFile` backend in a temporary directory and loads the patched
+modules by path, so it needs no GPU and no SGLang runtime dependencies. It
+covers: a real-file round trip restoring distinct target/draft KV, QSA indexer
+pages and the recurrent slot into both the request and the published node;
+belief publication only at the storage ack with staging leased until then; a
+deleted sidecar shortening the existence query and re-arming the write; a
+cancelled hold publishing nothing and its slots safely reused; recurrent
+pressure deferring without charge or reservation, bounded fallback, and fsched
+eligibility/ownership including the continuing-chunk no-double-charge rule.
+
+Not covered here: GPU numerics of the restored state, and multi-window
+streaming. Both stay on the milestone's GPU gate.

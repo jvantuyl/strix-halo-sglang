@@ -19,7 +19,13 @@ def init_policy():
     cls = next(n for n in ast.parse(src.read_text()).body
                if isinstance(n, ast.ClassDef) and n.name == "Scheduler")
     method = next(f for f in cls.body if isinstance(f, ast.FunctionDef) and f.name == "init_schedule_policy")
-    ns = dict(SchedulePolicy=Mock(), get_parallel=lambda: NS(tp_size=1, pp_size=1, dp_size=1),
+    # Patch 66 makes the HiCache arm read the installed host-memory mode; the
+    # production/default namespace keeps the guard closed.
+    get_memory = lambda: NS(
+        hicache_host_memory_mode="page_first", hicache_storage_backend=None
+    )
+    ns = dict(SchedulePolicy=Mock(), get_memory=get_memory,
+              get_parallel=lambda: NS(tp_size=1, pp_size=1, dp_size=1),
               get_disagg=lambda: NS(disaggregation_mode="null"),
               get_schedule=lambda: NS(enable_prefill_delayer=False),
               RecentPrefillBatchSizeTracker=Mock(), NewTokenRatioTracker=Mock(),

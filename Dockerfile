@@ -607,3 +607,7 @@ RUN python3 /tmp/patch_fsched_mtp_off.py && rm /tmp/patch_fsched_mtp_off.py
 # --- patch 65: request-scoped SSE prefill progress comments ---
 COPY patches/patch_prefill_heartbeat.py /tmp/patch_prefill_heartbeat.py
 RUN python3 /tmp/patch_prefill_heartbeat.py && rm /tmp/patch_prefill_heartbeat.py
+
+# --- patch 66: buffer-only Mamba/side-state disk lifecycle (trial profile only) ---
+COPY patches/patch_hicache_disk.py /tmp/patch_hicache_disk.py
+RUN python3 /tmp/patch_hicache_disk.py && rm /tmp/patch_hicache_disk.py

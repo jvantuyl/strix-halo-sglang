@@ -1,0 +1,1439 @@
+#!/usr/bin/env python3
+"""Focused CPU checks for the trial-only HiCache disk lifecycle (patch 66).
+
+Run against a patched SGLang tree without a GPU or the image:
+
+    python3 tests/check_hicache_disk.py /sgl-workspace/sglang
+
+The tree is loaded by file path with small stubs, so the host Python does not
+need SGLang's runtime dependencies. The file backend (``HiCacheFile``) is the
+real implementation and every byte crosses a real file in a temporary
+directory; only the pools, the cache controller and the tree core are fakes.
+
+Covered here (VAL-SHORT-003 / VAL-SHORT-004):
+
+  * write path: one storage file per pool, per-pool existence beliefs, and no
+    belief before the storage ack; staging stays leased until that ack;
+  * read path: distinct target/draft KV, QSA indexer pages and the recurrent
+    Mamba state restored through a staged plan and component load-back
+    contexts, with the request slot and the published node copy both bound;
+  * missing side-state: a hole in one pool is visible to the existence query
+    and re-arms the per-pool backup gate;
+  * cancel/failure: a cancelled hold frees KV and Mamba staging, publishes
+    nothing, and the slots are safe to reuse;
+  * admission pressure: an unavailable recurrent slot defers the request
+    without charging it or consuming staging; the bounded retry drops the
+    hold and falls back to recompute without leaking a reservation;
+  * fsched eligibility: pending I/O and oversized recurrent reservations skip
+    the auction while unrelated runnable candidates stay eligible, and a
+    continuing chunk keeps its already-owned slot without a re-charge.
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import importlib
+import os
+import shutil
+import sys
+import tempfile
+import types
+from array import array
+from enum import Enum
+from pathlib import Path
+from typing import NamedTuple, Optional
+
+import torch
+
+SRC = Path(sys.argv[1] if len(sys.argv) > 1 else "/sgl-workspace/sglang")
+PKG = SRC / "python"
+ROOT = PKG / "sglang"
+
+_TEMP_DIRS: list[str] = []
+_FAILURES: list[str] = []
+_CHECKS = 0
+
+
+def check(label: str, ok: bool, detail: str = "") -> None:
+    global _CHECKS
+    _CHECKS += 1
+    mark = "PASS" if ok else "FAIL"
+    print(f"  [{mark}] {label}" + (f" ({detail})" if detail and not ok else ""))
+    if not ok:
+        _FAILURES.append(label)
+
+
+# --------------------------------------------------------------------------
+# Load the patched source by path. A stub ``sglang`` package keeps the real
+# ``sglang/__init__.py`` (HF patches, lang API) out of the import.
+# --------------------------------------------------------------------------
+def _install_package_stubs() -> None:
+    sglang_pkg = types.ModuleType("sglang")
+    sglang_pkg.__path__ = [str(ROOT.parent)]
+    sys.modules["sglang"] = sglang_pkg
+    srt_pkg = types.ModuleType("sglang.srt")
+    srt_pkg.__path__ = [str(ROOT / "srt")]
+    sys.modules["sglang.srt"] = srt_pkg
+
+
+_install_package_stubs()
+
+
+def load_defs(module_name, path, names, extra=None):
+    module = types.ModuleType(module_name)
+    module.__path__ = []
+    sys.modules[module_name] = module
+    env = {
+        "__name__": module_name,
+        "dataclasses": dataclasses,
+        "NamedTuple": NamedTuple,
+        "Optional": Optional,
+        "torch": torch,
+        "array": array,
+        "Union": __import__("typing").Union,
+        "Iterator": __import__("typing").Iterator,
+        "Tuple": __import__("typing").Tuple,
+        "Sequence": __import__("typing").Sequence,
+        "Any": object,
+        "Enum": Enum,
+        **(extra or {}),
+    }
+    tree = ast.parse(path.read_text())
+    body = [n for n in tree.body if getattr(n, "name", None) in names]
+    assert {n.name for n in body} == set(names), (path, names)
+    future = ast.parse("from __future__ import annotations").body
+    exec(
+        compile(ast.Module(body=future + body, type_ignores=[]), str(path), "exec"),
+        env,
+    )
+    for name in names:
+        setattr(module, name, env[name])
+    return module
+
+
+radix = load_defs(
+    "sglang.srt.mem_cache.radix_cache",
+    ROOT / "srt/mem_cache/radix_cache.py",
+    ["RadixKey"],
+)
+RadixKey = radix.RadixKey
+
+base = load_defs(
+    "sglang.srt.mem_cache.base_prefix_cache",
+    ROOT / "srt/mem_cache/base_prefix_cache.py",
+    [
+        "CacheRequestHandle",
+        "DecLockRefParams",
+        "EvictParams",
+        "IncLockRefResult",
+        "InitLoadBackParams",
+        "InsertParams",
+        "InsertResult",
+        "MatchPrefixParams",
+        "MatchResult",
+    ],
+    extra={"RadixKey": RadixKey},
+)
+
+ComponentType = importlib.import_module(
+    "sglang.srt.mem_cache.unified_cache.component_type"
+).ComponentType
+
+cc_mod = types.ModuleType("sglang.srt.managers.cache_controller")
+cc_mod.HICACHE_WRITE_STAGING_POOL_FRACTION = 0.5
+sys.modules["sglang.srt.managers.cache_controller"] = cc_mod
+
+
+class CacheTransferPhase(str, Enum):
+    BACKUP_HOST = "backup_host"
+    BACKUP_STORAGE = "backup_storage"
+    LOAD_BACK = "load_back"
+    PREFETCH = "prefetch"
+
+
+comp_mod = types.ModuleType("sglang.srt.mem_cache.unified_cache.components")
+comp_mod.ComponentType = ComponentType
+comp_mod.CacheTransferPhase = CacheTransferPhase
+comp_mod.BASE_COMPONENT_TYPE = ComponentType.FULL
+sys.modules["sglang.srt.mem_cache.unified_cache.components"] = comp_mod
+
+pipe_mod = importlib.import_module("sglang.srt.mem_cache.buffer_mode.pipeline")
+BufferModePipeline = pipe_mod.BufferModePipeline
+_StagedPrefetch = pipe_mod._StagedPrefetch
+
+from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (  # noqa: E402
+    StorageExistenceCache,
+)
+from sglang.srt.mem_cache.hicache_storage import (  # noqa: E402
+    HiCacheFile,
+    HiCacheStorageConfig,
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
+    SidecarPoolSpec,
+)
+from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan  # noqa: E402
+from sglang.srt.mem_cache.unified_cache.cache_action import (  # noqa: E402
+    RebuildFullToSWAMapping,
+)
+from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (  # noqa: E402
+    BufferBackupSnapshot,
+    BufferBackupState,
+)
+
+pipe_mod.RebuildFullToSWAMapping = RebuildFullToSWAMapping
+
+PAGE_SIZE = 4
+NUM_TOKENS = 12
+NUM_PAGES = NUM_TOKENS // PAGE_SIZE
+HASHES = ["h0", "h1", "h2"]
+NODE_ID = 7
+SOURCE_MAMBA_SLOT = 5
+
+
+# --------------------------------------------------------------------------
+# Fake pools: just enough of HostKVCache / a paged allocator for the pipeline.
+# --------------------------------------------------------------------------
+class FakeHostPool:
+    def __init__(self, page_size, pages, item_bytes, fill=0):
+        self.page_size = page_size
+        self.size = page_size * pages
+        self.logical_size = self.size
+        self.item_bytes = item_bytes
+        self.data = torch.full((self.size, item_bytes), fill, dtype=torch.uint8)
+        self.free_tokens = list(range(self.size))
+        self.size_per_token = item_bytes
+
+    def alloc(self, n):
+        if n > len(self.free_tokens):
+            return None
+        out = self.free_tokens[:n]
+        del self.free_tokens[:n]
+        return torch.tensor(out, dtype=torch.int64)
+
+    def free(self, indices):
+        self.free_tokens.extend(int(i) for i in indices.tolist())
+        self.free_tokens.sort()
+
+    def available_size(self):
+        return len(self.free_tokens)
+
+    def get_data_page(self, offset, flat=True):
+        page = int(offset) // self.page_size
+        return self.data[
+            page * self.page_size : (page + 1) * self.page_size
+        ].reshape(-1)
+
+    def set_from_flat_data_page(self, offset, data_page):
+        page = int(offset) // self.page_size
+        self.data[page * self.page_size : (page + 1) * self.page_size] = (
+            data_page.reshape(self.page_size, self.item_bytes)
+        )
+
+    def get_dummy_flat_data_page(self):
+        return torch.zeros(self.page_size * self.item_bytes, dtype=torch.uint8)
+
+
+class DevicePool:
+    def __init__(self, size, item_bytes):
+        self.data = torch.zeros((size, item_bytes), dtype=torch.uint8)
+        self.free = list(range(size))
+
+    def alloc(self, n):
+        if n > len(self.free):
+            return None
+        out = self.free[:n]
+        del self.free[:n]
+        return torch.tensor(out, dtype=torch.int64)
+
+    def release(self, idx):
+        self.free.extend(int(i) for i in idx.tolist())
+        self.free.sort()
+
+
+class Entry:
+    def __init__(self, host_pool):
+        self.host_pool = host_pool
+        self.device_alloc_fn = None
+        self.device_free_fn = None
+        self.device_pool = None
+
+
+class FakeGroup:
+    def __init__(self, pools):
+        self.entry_map = pools
+        self.page_size = pools[PoolName.KV].host_pool.page_size
+        self.layout = "page_first_direct"
+        self.anchor_entry = pools[PoolName.KV]
+        self.size = pools[PoolName.KV].host_pool.size
+
+    def alloc(self, n):
+        return self.entry_map[PoolName.KV].host_pool.alloc(n)
+
+    def free(self, indices):
+        self.entry_map[PoolName.KV].host_pool.free(indices)
+
+    def available_size(self):
+        return self.entry_map[PoolName.KV].host_pool.available_size()
+
+    def resolve_host_transfers(
+        self, transfers, primary_device_indices, primary_host_indices
+    ):
+        for transfer in transfers:
+            if (
+                transfer.indices_from_pool is not None
+                or transfer.host_indices is not None
+            ):
+                continue
+            entry = self.entry_map[transfer.name]
+            host = entry.host_pool.alloc(len(transfer.device_indices))
+            if host is None:
+                return None
+            transfer.host_indices = host
+        return transfers
+
+
+class FakeReqKV:
+    def __init__(self):
+        self.holds_mamba = False
+        self.mamba_pool_idx = None
+        self.cache_protected_len = 0
+        self.mamba_cow_src_index = None
+        self.mamba_needs_clear = False
+
+
+class FakeReq:
+    def __init__(self, rid="r1"):
+        self.rid = rid
+        self.cache_request_handle = base.CacheRequestHandle(rid, 0)
+        self.kv = FakeReqKV()
+        self.prefix_indices = torch.empty(0, dtype=torch.int64)
+        self.last_node = 0
+        self.host_hit_length = 0
+        self.swa_host_hit_length = 0
+        self.mamba_host_hit_length = 0
+        self.storage_hit_length = 0
+        self.storage_hit_start = None
+        self.host_hit_is_storage = False
+        self.host_loaded_length = 0
+        self.staged_prefetch_plan = None
+        self.extra_key = None
+        self.cache_salt = None
+        self.full_untruncated_fill_ids = list(range(64))
+        self.sampling_params = types.SimpleNamespace(max_new_tokens=4)
+        self.retracted_stain = False
+
+
+class FakeMambaAllocator:
+    def __init__(self, pool):
+        self.pool = pool
+
+    def alloc(self, n):
+        return self.pool.alloc(n)
+
+    def free(self, idx):
+        self.pool.release(idx)
+
+    def schedulable_available_size(self):
+        return len(self.pool.free)
+
+
+class FakeReqPool:
+    def __init__(self):
+        self.mamba_pool = types.SimpleNamespace(replayssm_write_pos=None)
+        self.mamba_allocator = FakeMambaAllocator(DevicePool(16, 8))
+        self.translate_mamba_indices = lambda x: x
+
+
+class FakeTreeCore:
+    def __init__(self, kv_device, mamba_device):
+        self.kv_device = kv_device
+        self.mamba_device = mamba_device
+        self.hash_values = list(HASHES)
+        self.kv_rows = torch.arange(NUM_TOKENS, dtype=torch.int64)
+        self.mamba_slot = torch.tensor([SOURCE_MAMBA_SLOT], dtype=torch.int64)
+        self.is_eagle = False
+        self.empty_match_result = types.SimpleNamespace(
+            device_indices=torch.empty(0, dtype=torch.int64), last_device_node=0
+        )
+
+    def snapshot_buffer_backup(self, node_id, pass_prefix_keys):
+        if node_id != NODE_ID:
+            return None
+        return BufferBackupSnapshot(
+            node_id=NODE_ID,
+            parent_node_id=0,
+            parent_is_root=True,
+            parent_last_hash=None,
+            hash_values=list(self.hash_values),
+            key=RadixKey(list(range(NUM_TOKENS)), cache_salt=None),
+            prefix_keys=None,
+        )
+
+    def validate_buffer_backup(self, node_id, expected_key_length):
+        return BufferBackupState(
+            parent_node_id=0, parent_is_root=True, parent_last_hash=None
+        )
+
+    def build_backup_spec(self, node_id):
+        return self.kv_rows.clone(), {
+            ComponentType.MAMBA: [
+                PoolTransfer(
+                    name=PoolName.MAMBA, device_indices=self.mamba_slot.clone()
+                )
+            ]
+        }
+
+    def build_hicache_transfers(self, ct, node_id, phase, **kwargs):
+        if ct == ComponentType.MAMBA and phase == CacheTransferPhase.BACKUP_HOST:
+            return [
+                PoolTransfer(
+                    name=PoolName.MAMBA, device_indices=self.mamba_slot.clone()
+                )
+            ]
+        if ct == ComponentType.MAMBA and phase == CacheTransferPhase.PREFETCH:
+            return [
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    keys=["__placeholder__"],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            ]
+        return None
+
+    def match_full_device_prefix(self, key):
+        return 0, 0, 0
+
+    def collect_full_device_indices(self, node_id, root_id):
+        return torch.empty(0, dtype=torch.int64)
+
+    def is_root(self, node_id):
+        return node_id == 0
+
+
+class FakeKVAllocator:
+    def __init__(self, pool):
+        self.pool = pool
+
+    def alloc(self, n):
+        return self.pool.alloc(n)
+
+    def free(self, idx):
+        self.pool.release(idx)
+
+    def available_size(self):
+        return len(self.pool.free)
+
+    def full_available_size(self):
+        return len(self.pool.free)
+
+
+class FakeCacheController:
+    """Copies bytes between the fake pools; storage goes through HiCacheFile."""
+
+    def __init__(self, group, backend, device_pools):
+        self.mem_pool_host = group
+        self.backend = backend
+        self.device_pools = device_pools
+        self.prefetch_tokens_occupied = 0
+        self.write_ops = []
+        self.storage_ops = {}
+        self._op = 100
+        self.load_ops = []
+        self.last_load = torch.empty(0, dtype=torch.int64)
+
+    def start_writing(self):
+        pass
+
+    def write(self, device_indices, node_id=-1, extra_pools=None, flush=True):
+        host = self.mem_pool_host.alloc(len(device_indices))
+        if host is None:
+            return None
+        if extra_pools and self.mem_pool_host.resolve_host_transfers(
+            extra_pools, device_indices, host
+        ) is None:
+            self.mem_pool_host.free(host)
+            return None
+        self.device_pools["kv_host"].data[host] = self.device_pools["kv"].data[
+            device_indices
+        ]
+        for transfer in extra_pools or ():
+            if transfer.indices_from_pool is not None:
+                continue
+            self.mem_pool_host.entry_map[transfer.name].host_pool.data[
+                transfer.host_indices
+            ] = self.device_pools[str(transfer.name)].data[transfer.device_indices]
+        # A derived sidecar reuses the source pool's host slots; stage its
+        # device page (one per source KV page) into those slots.
+        for transfer in extra_pools or ():
+            if transfer.indices_from_pool != PoolName.KV:
+                continue
+            host_pool = self.mem_pool_host.entry_map[transfer.name].host_pool
+            for i in range(len(device_indices) // PAGE_SIZE):
+                host_page = int(host[i * PAGE_SIZE]) // PAGE_SIZE
+                dev_page = int(device_indices[i * PAGE_SIZE]) // PAGE_SIZE
+                host_pool.data[
+                    host_page * PAGE_SIZE : (host_page + 1) * PAGE_SIZE
+                ] = (
+                    self.device_pools[str(transfer.name)]
+                    .data[dev_page]
+                    .unsqueeze(0)
+                    .expand(PAGE_SIZE, -1)
+                )
+        self.write_ops.append((host, extra_pools))
+        return host
+
+    def write_storage(
+        self, host_indices, token_ids, hash_values, prefix_keys, extra_pools=None
+    ):
+        transfers = [
+            PoolTransfer(
+                name=PoolName.KV, host_indices=host_indices, keys=list(hash_values)
+            )
+        ]
+        for transfer in extra_pools or ():
+            if transfer.indices_from_pool == PoolName.KV:
+                transfers.append(
+                    PoolTransfer(
+                        name=transfer.name,
+                        host_indices=host_indices,
+                        keys=list(hash_values),
+                        hit_policy=transfer.hit_policy,
+                    )
+                )
+            else:
+                transfers.append(transfer)
+        results = self.backend.batch_set_v2(transfers)
+        self._op += 1
+        self.storage_ops[self._op] = (transfers, results)
+        return self._op
+
+    def append_host_mem_release(self, *args, **kwargs):
+        pass
+
+    def load(self, host_indices, node_id=-1, extra_pools=None):
+        kv_dst = self.device_pools["kv"].alloc(len(host_indices))
+        if kv_dst is None:
+            return None
+        for transfer in extra_pools or ():
+            if transfer.indices_from_pool == PoolName.KV:
+                transfer.host_indices = host_indices
+                transfer.device_indices = kv_dst
+            elif transfer.device_indices is None:
+                dst = self.device_pools[str(transfer.name)].alloc(
+                    len(transfer.host_indices)
+                )
+                if dst is None:
+                    self.device_pools["kv"].release(kv_dst)
+                    return None
+                transfer.device_indices = dst
+        self.device_pools["kv"].data[kv_dst] = self.device_pools["kv_host"].data[
+            host_indices
+        ]
+        for transfer in extra_pools or ():
+            if transfer.name == PoolName.MAMBA:
+                self.device_pools["mamba"].data[transfer.device_indices] = (
+                    self.mem_pool_host.entry_map[
+                        PoolName.MAMBA
+                    ].host_pool.data[transfer.host_indices]
+                )
+            if (
+                transfer.indices_from_pool == PoolName.KV
+                and transfer.name != PoolName.KV
+            ):
+                host_pool = self.mem_pool_host.entry_map[transfer.name].host_pool
+                dev_pool = self.device_pools[str(transfer.name)]
+                for i in range(len(host_indices) // PAGE_SIZE):
+                    src_page = int(host_indices[i * PAGE_SIZE]) // PAGE_SIZE
+                    dst_page = int(kv_dst[i * PAGE_SIZE]) // PAGE_SIZE
+                    dev_pool.data[dst_page] = host_pool.data[src_page * PAGE_SIZE]
+        self.load_ops.append((host_indices, kv_dst, extra_pools))
+        self.last_load = kv_dst
+        return kv_dst
+
+
+class FakeCache:
+    def __init__(self, controller, sidecars):
+        self.enable_storage = True
+        self.enable_storage_metrics = False
+        self.hicache_storage_pass_prefix_keys = True
+        self.page_size = PAGE_SIZE
+        self.cache_controller = controller
+        self.storage_existence_cache = StorageExistenceCache()
+        self.tree_core = None
+        self.tree_components = [ComponentType.FULL, ComponentType.MAMBA]
+        self.components = {}
+        self.sidecar_pool_specs = sidecars
+        self.inserted = []
+        self.supports_swa = lambda: False
+        self.supports_mamba = lambda: True
+        self.token_to_kv_pool_allocator = FakeKVAllocator(controller.device_pools["kv"])
+        self.req_to_token_pool = FakeReqPool()
+        self.deferred = []
+        self._desc = "fake cache"
+
+    def inc_lock_ref(self, node_id):
+        return base.IncLockRefResult(node_id=node_id)
+
+    def dec_lock_ref(self, node_id, params=None):
+        pass
+
+    def evict_for_alloc(self, params):
+        pass
+
+    def _build_backup_sidecar(self, device_value, comp_xfers):
+        kv = PoolTransfer(name=PoolName.KV, device_indices=device_value)
+        out = []
+        for spec in self.sidecar_pool_specs:
+            source = (
+                kv
+                if spec.indices_from_pool == PoolName.KV
+                else (comp_xfers.get(ComponentType.MAMBA) or [None])[0]
+            )
+            if source is None or source.device_indices is None:
+                continue
+            out.append(
+                PoolTransfer(
+                    name=spec.pool_name,
+                    keys=source.keys,
+                    hit_policy=spec.hit_policy,
+                    indices_from_pool=spec.indices_from_pool,
+                )
+            )
+        return out
+
+    def _log_storage_prefetch_deferred(self, num_tokens, reason):
+        self.deferred.append((num_tokens, reason))
+
+    def _resolve_storage_prefetch_tokens(self, request, tokens, reason=None):
+        pass
+
+    def _finish_storage_prefetch(self, request, fulfilled_tokens=0, reason=None):
+        pass
+
+    def insert(self, params):
+        self.inserted.append(params)
+        return base.InsertResult(prefix_len=len(params.key), last_device_node=1)
+
+    def match_prefix(self, params):
+        return types.SimpleNamespace(
+            device_indices=self.cache_controller.last_load,
+            last_device_node=1,
+        )
+
+
+def load_mamba_component():
+    """Load the real Mamba load-back methods without the components package."""
+    module_name = "hicache_components_under_test"
+    sys.modules[module_name] = types.ModuleType(module_name)
+    env = {
+        "__name__": module_name,
+        "dataclasses": dataclasses,
+        "Optional": Optional,
+        "Any": object,
+        "torch": torch,
+        "PoolName": PoolName,
+        "PoolTransfer": PoolTransfer,
+        "InsertResult": base.InsertResult,
+        "EvictParams": base.EvictParams,
+        "CacheTransferPhase": CacheTransferPhase,
+        "ComponentType": ComponentType,
+        "PrepareLoadBackResult": None,
+        "BufferLoadBackContext": None,
+    }
+    base_tree = ast.parse(
+        (ROOT / "srt/mem_cache/unified_cache/components/base.py").read_text()
+    )
+    base_body = [
+        n
+        for n in base_tree.body
+        if getattr(n, "name", None)
+        in ("PrepareLoadBackResult", "BufferLoadBackContext")
+    ]
+    future = ast.parse("from __future__ import annotations").body
+    exec(
+        compile(
+            ast.Module(body=future + base_body, type_ignores=[]), "base.py", "exec"
+        ),
+        env,
+    )
+    mamba_tree = ast.parse(
+        (ROOT / "srt/mem_cache/unified_cache/components/mamba.py").read_text()
+    )
+    mamba_cls = next(
+        n for n in mamba_tree.body if getattr(n, "name", None) == "MambaComponent"
+    )
+    wanted = {
+        "prepare_load_back",
+        "_alloc_request_state_slot",
+        "prepare_buffer_load_back",
+        "finalize_load_back",
+    }
+    mamba_cls.body = [n for n in mamba_cls.body if getattr(n, "name", None) in wanted]
+    mamba_cls.bases = []
+    mamba_cls.decorator_list = []
+    ctx_cls = next(
+        n
+        for n in mamba_tree.body
+        if getattr(n, "name", None) == "_MambaBufferLoadBackContext"
+    )
+    module = ast.Module(body=future + [mamba_cls, ctx_cls], type_ignores=[])
+    ast.fix_missing_locations(module)
+    exec(compile(module, "mamba.py", "exec"), env)
+    env["MambaComponent"].component_type = ComponentType.MAMBA
+    return env["MambaComponent"], env["BufferLoadBackContext"]
+
+
+def _storage_config():
+    return HiCacheStorageConfig(
+        tp_rank=0,
+        tp_size=1,
+        pp_rank=0,
+        pp_size=1,
+        attn_cp_rank=0,
+        attn_cp_size=1,
+        is_mla_model=False,
+        enable_storage_metrics=False,
+        is_page_first_layout=True,
+        model_name="trial",
+        tp_lcm_size=1,
+        should_split_heads=False,
+        dp_rank=0,
+        extra_config=None,
+    )
+
+
+def make_pipeline():
+    """Wire a buffer-only pipeline to a real HiCacheFile backend."""
+    pools_host = {
+        PoolName.KV: FakeHostPool(PAGE_SIZE, 16, 4),
+        PoolName.MAMBA: FakeHostPool(1, 16, 8),
+        PoolName.INDEXER: FakeHostPool(PAGE_SIZE, 16, 2),
+        PoolName.DRAFT: FakeHostPool(PAGE_SIZE, 16, 2),
+        PoolName.DRAFT_INDEXER: FakeHostPool(PAGE_SIZE, 16, 2),
+    }
+    devices = {
+        PoolName.KV: DevicePool(64, 4),
+        PoolName.MAMBA: DevicePool(16, 8),
+        PoolName.INDEXER: DevicePool(16, 2),
+        PoolName.DRAFT: DevicePool(16, 2),
+        PoolName.DRAFT_INDEXER: DevicePool(16, 2),
+    }
+    kv_rows = torch.arange(64, dtype=torch.int64)
+    devices[PoolName.KV].data = (
+        (kv_rows.view(64, 1) % 251).to(torch.uint8).expand(64, 4).clone()
+    )
+    for pool, base_value in (
+        (PoolName.MAMBA, 31),
+        (PoolName.INDEXER, 101),
+        (PoolName.DRAFT, 151),
+        (PoolName.DRAFT_INDEXER, 201),
+    ):
+        rows = torch.arange(16, dtype=torch.int64)
+        devices[pool].data = (
+            (rows.view(16, 1) + base_value)
+            .to(torch.uint8)
+            .expand(16, devices[pool].data.shape[1])
+            .clone()
+        )
+    # The node's own KV pages and recurrent slot are already owned by a
+    # request; only the free slots may be handed to a load-back.
+    devices[PoolName.KV].free = [i for i in range(64) if i >= NUM_TOKENS]
+    devices[PoolName.MAMBA].free = [
+        i for i in range(16) if i != SOURCE_MAMBA_SLOT
+    ]
+
+    entries = {name: Entry(pool) for name, pool in pools_host.items()}
+    group = FakeGroup(entries)
+    backend_dir = tempfile.mkdtemp(prefix="hicache-disk-")
+    _TEMP_DIRS.append(backend_dir)
+    backend = HiCacheFile(_storage_config(), file_path=backend_dir)
+    for name, host_pool in pools_host.items():
+        backend.register_mem_host_pool_v2(host_pool, name)
+
+    sidecars = [
+        SidecarPoolSpec(
+            pool_name=PoolName.INDEXER,
+            indices_from_pool=PoolName.KV,
+            hit_policy=PoolHitPolicy.ALL_PAGES,
+        ),
+        SidecarPoolSpec(
+            pool_name=PoolName.DRAFT,
+            indices_from_pool=PoolName.KV,
+            hit_policy=PoolHitPolicy.ALL_PAGES,
+        ),
+        SidecarPoolSpec(
+            pool_name=PoolName.DRAFT_INDEXER,
+            indices_from_pool=PoolName.KV,
+            hit_policy=PoolHitPolicy.ALL_PAGES,
+        ),
+    ]
+    controller = FakeCacheController(
+        group,
+        backend,
+        {
+            "kv_host": pools_host[PoolName.KV],
+            "mamba_host": pools_host[PoolName.MAMBA],
+            **{str(name): pool for name, pool in devices.items()},
+        },
+    )
+    tree = FakeTreeCore(devices[PoolName.KV], devices[PoolName.MAMBA])
+    cache = FakeCache(controller, sidecars)
+    cache.tree_core = tree
+
+    mamba_cls, buffer_ctx = load_mamba_component()
+    mamba_comp = mamba_cls.__new__(mamba_cls)
+    mamba_comp.cache = cache
+    cache.components = {
+        ComponentType.FULL: types.SimpleNamespace(
+            component_type=ComponentType.FULL,
+            prepare_buffer_load_back=lambda req, staged: buffer_ctx(),
+        ),
+        ComponentType.MAMBA: mamba_comp,
+    }
+    cache.req_to_token_pool.mamba_allocator.pool = devices[PoolName.MAMBA]
+
+    pipeline = BufferModePipeline.__new__(BufferModePipeline)
+    pipeline._cache = cache
+    pipeline._swa_window_pages = 0
+    pipeline.write_backlog_cap = 10**9
+    pipeline.anchor_lock_cap_tokens = 10**6
+    pipeline.reset()
+    return types.SimpleNamespace(
+        cache=cache,
+        pipeline=pipeline,
+        controller=controller,
+        backend=backend,
+        pools=entries,
+        devices=devices,
+        tree=tree,
+        backend_dir=backend_dir,
+    )
+
+
+def write_node(env):
+    """One complete backup: intent, D2H ack, storage ack."""
+    env.pipeline.enqueue_backup_intent(NODE_ID)
+    env.pipeline.flush_pending_writes()
+    ack = next(iter(env.pipeline.ongoing_write_through))
+    env.pipeline.finish_backup_ack(ack)
+    op = next(iter(env.pipeline.ongoing_backup))
+    env.pipeline.finish_storage_write_ack(op)
+
+
+def stage_fetch(env, hashes=None, include_mamba=True):
+    """Real file fetch for KV + Mamba + sidecars, planned for admission."""
+    hashes = hashes or list(HASHES)
+    req = FakeReq()
+    read_kv = env.pools[PoolName.KV].host_pool.alloc(NUM_TOKENS)
+    read_mamba = (
+        env.pools[PoolName.MAMBA].host_pool.alloc(1) if include_mamba else None
+    )
+    read_xfers = []
+    if include_mamba:
+        read_xfers.append(
+            PoolTransfer(
+                name=PoolName.MAMBA,
+                host_indices=read_mamba,
+                keys=[hashes[-1]],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+        )
+    for name in (PoolName.INDEXER, PoolName.DRAFT, PoolName.DRAFT_INDEXER):
+        read_xfers.append(
+            PoolTransfer(
+                name=name,
+                host_indices=read_kv,
+                keys=list(hashes),
+                hit_policy=PoolHitPolicy.ALL_PAGES,
+                indices_from_pool=PoolName.KV,
+            )
+        )
+    results = env.backend.batch_get_v2(read_xfers)
+    env.pipeline.staged_prefetches[req.cache_request_handle] = _StagedPrefetch(
+        request=req.cache_request_handle,
+        key_tokens=array("q", range(NUM_TOKENS)),
+        extra_key=None,
+        cache_salt=None,
+        matched_len=0,
+        num_tokens=NUM_TOKENS,
+        occupied_tokens=NUM_TOKENS,
+        host_indices=read_kv,
+        aux_xfers=read_xfers,
+        hash_values=list(hashes),
+        operation_id=0,
+    )
+    planned = env.pipeline.prepare_staged_prefetch(req)
+    return req, read_kv, read_mamba, read_xfers, results, planned
+
+
+def load_back(env, req):
+    return env.pipeline.init_load_back(
+        base.InitLoadBackParams(
+            best_match_node=0, host_hit_length=req.host_hit_length, req=req
+        )
+    )
+
+
+# --------------------------------------------------------------------------
+# Tests
+# --------------------------------------------------------------------------
+def test_round_trip() -> None:
+    print("real file round trip (write/ack, restore, ownership):")
+    env = make_pipeline()
+    kv_host = env.pools[PoolName.KV].host_pool
+    mamba_host = env.pools[PoolName.MAMBA].host_pool
+
+    env.pipeline.enqueue_backup_intent(NODE_ID)
+    check("intent admitted once", len(env.pipeline.pending_write_queue) == 1)
+    env.pipeline.flush_pending_writes()
+    check("one D2H launch", len(env.controller.write_ops) == 1)
+    host_kv, aux = env.controller.write_ops[0]
+    check(
+        "staging stays leased before the D2H ack",
+        int(host_kv[0]) not in kv_host.free_tokens,
+    )
+    check("no belief before the storage ack", len(env.cache.storage_existence_cache) == 0)
+
+    ack = next(iter(env.pipeline.ongoing_write_through))
+    env.pipeline.finish_backup_ack(ack)
+    check(
+        "D2H ack alone publishes no belief",
+        len(env.cache.storage_existence_cache) == 0,
+    )
+    check(
+        "staging stays leased until the storage ack",
+        int(host_kv[0]) not in kv_host.free_tokens,
+    )
+    op = next(iter(env.pipeline.ongoing_backup))
+    env.pipeline.finish_storage_write_ack(op)
+
+    beliefs = env.cache.storage_existence_cache
+    check(
+        "KV belief covers all pages",
+        beliefs.covers_all(PoolName.KV, HASHES, extra_cover=()),
+    )
+    for pool, keys in (
+        (PoolName.INDEXER, HASHES),
+        (PoolName.DRAFT, HASHES),
+        (PoolName.DRAFT_INDEXER, HASHES),
+        (PoolName.MAMBA, ["h2"]),
+    ):
+        check(
+            f"{pool.value} belief recorded per pool",
+            beliefs.covers_all(pool, keys, extra_cover=()),
+        )
+    check("one belief per written page per pool", len(beliefs) == 13,
+          f"len={len(beliefs)}")
+    check(
+        "storage ack releases the staging lease",
+        int(host_kv[0]) in kv_host.free_tokens
+        and all(
+            int(t.host_indices[0]) in mamba_host.free_tokens
+            for t in aux
+            if t.name == PoolName.MAMBA
+        ),
+    )
+
+    files = set(os.listdir(env.backend_dir))
+    expected = {
+        "h0_trial_0_1.bin",
+        "h1_trial_0_1.bin",
+        "h2_trial_0_1.bin",
+        "h0.indexer_trial_0_1.bin",
+        "h0.draft_trial_0_1.bin",
+        "h0.draft_indexer_trial_0_1.bin",
+        "h2.mamba_trial_0_1.bin",
+    }
+    check(
+        "real file backend wrote every pool",
+        expected <= files,
+        f"missing={sorted(expected - files)}",
+    )
+
+    req, read_kv, read_mamba, read_xfers, results, planned = stage_fetch(env)
+    check(
+        "backend fetch succeeds for every pool",
+        all(all(v) for v in results.values()),
+        str(results),
+    )
+    check("staged plan built", planned)
+    check("plan carries the recurrent slot", req.staged_prefetch_plan.mamba_slots == 1)
+    check(
+        "admission metadata matches the plan",
+        (req.host_hit_length, req.mamba_host_hit_length) == (NUM_TOKENS, 1),
+    )
+
+    loaded = load_back(env, req)
+    check("load-back returns the committed span", loaded is not None and len(loaded[0]) == NUM_TOKENS)
+    check("request state slot bound", req.kv.mamba_pool_idx is not None)
+    inserted = env.cache.inserted[-1]
+    check("node copy published through insert", inserted.mamba_value is not None)
+
+    env.pipeline.try_finish_load_back(-1)
+    kv_dst = env.controller.last_load
+    kv_dev = env.devices[PoolName.KV]
+    mamba_dev = env.devices[PoolName.MAMBA]
+    draft_dev = env.devices[PoolName.DRAFT]
+    indexer_dev = env.devices[PoolName.INDEXER]
+    pages = torch.arange(NUM_PAGES) * PAGE_SIZE
+    dst_pages = torch.tensor([int(kv_dst[int(p)]) // PAGE_SIZE for p in pages])
+
+    check(
+        "target KV restored",
+        torch.equal(kv_dev.data[kv_dst], kv_dev.data[0:NUM_TOKENS]),
+    )
+    check(
+        "draft KV restored from its own pool",
+        torch.equal(draft_dev.data[dst_pages], draft_dev.data[pages // PAGE_SIZE]),
+    )
+    check(
+        "draft KV is distinct from target KV",
+        not torch.equal(
+            draft_dev.data[dst_pages], kv_dev.data[kv_dst]
+        ),
+    )
+    check(
+        "QSA indexer pages restored",
+        torch.equal(
+            indexer_dev.data[dst_pages], indexer_dev.data[pages // PAGE_SIZE]
+        ),
+    )
+    node_slot = int(inserted.mamba_value[0])
+    req_slot = int(req.kv.mamba_pool_idx)
+    check(
+        "node copy carries the recurrent checkpoint",
+        torch.equal(mamba_dev.data[node_slot], mamba_dev.data[SOURCE_MAMBA_SLOT]),
+    )
+    check(
+        "request slot carries the recurrent checkpoint",
+        torch.equal(mamba_dev.data[req_slot], mamba_dev.data[SOURCE_MAMBA_SLOT]),
+    )
+    check(
+        "node copy and request slot are distinct fresh slots",
+        node_slot != req_slot
+        and node_slot != SOURCE_MAMBA_SLOT
+        and req_slot != SOURCE_MAMBA_SLOT,
+    )
+    check(
+        "staging drained after the fill ack",
+        int(read_kv[0]) in kv_host.free_tokens
+        and int(read_mamba[0]) in mamba_host.free_tokens,
+    )
+    check(
+        "no load-back entry survives its ack",
+        not env.pipeline.ongoing_buffer_load_back,
+    )
+
+
+def test_side_state_hole() -> None:
+    print("missing side-state is not credited and re-arms the write:")
+    env = make_pipeline()
+    write_node(env)
+
+    missing = "h1.draft_indexer_trial_0_1.bin"
+    os.unlink(os.path.join(env.backend_dir, missing))
+    result = env.backend.batch_exists_v2(
+        HASHES,
+        [
+            PoolTransfer(
+                name=PoolName.DRAFT_INDEXER,
+                keys=HASHES,
+                hit_policy=PoolHitPolicy.ALL_PAGES,
+            )
+        ],
+    )
+    check(
+        "hole shortens the usable prefix",
+        result.kv_hit_pages == 1,
+        f"kv_hit_pages={result.kv_hit_pages}",
+    )
+    check(
+        "per-pool hit count reports the hole",
+        result.extra_pool_hit_pages.get(PoolName.DRAFT_INDEXER.value) == 1
+        or result.extra_pool_hit_pages.get(PoolName.DRAFT_INDEXER) == 1,
+        str(result.extra_pool_hit_pages),
+    )
+
+    beliefs = StorageExistenceCache()
+    for pool, keys in (
+        (PoolName.KV, HASHES),
+        (PoolName.INDEXER, HASHES),
+        (PoolName.DRAFT, HASHES),
+        (PoolName.MAMBA, ["h2"]),
+    ):
+        beliefs.add(pool, keys)
+    env.cache.storage_existence_cache = beliefs
+    env.pipeline.enqueue_backup_intent(NODE_ID)
+    check(
+        "KV cover alone does not skip a side-state hole",
+        len(env.pipeline.pending_write_queue) == 1,
+    )
+    env.pipeline.flush_pending_writes()
+    check(
+        "sidecar-only rewrite keeps the write backlog balanced",
+        env.pipeline.write_backlog_tokens_ == 0,
+        f"backlog={env.pipeline.write_backlog_tokens_}",
+    )
+    ack = next(iter(env.pipeline.ongoing_write_through))
+    env.pipeline.finish_backup_ack(ack)
+    op = next(iter(env.pipeline.ongoing_backup))
+    env.pipeline.finish_storage_write_ack(op)
+
+    env.cache.storage_existence_cache = StorageExistenceCache()
+    for pool, keys in (
+        (PoolName.KV, HASHES),
+        (PoolName.INDEXER, HASHES),
+        (PoolName.DRAFT, HASHES),
+        (PoolName.DRAFT_INDEXER, HASHES),
+        (PoolName.MAMBA, ["h2"]),
+    ):
+        beliefs.add(pool, keys)
+    env.cache.storage_existence_cache = beliefs
+    env.pipeline.pending_write_queue.clear()
+    env.pipeline.enqueue_backup_intent(NODE_ID)
+    check(
+        "fully covered node is not rewritten",
+        len(env.pipeline.pending_write_queue) == 0,
+    )
+
+
+def test_cancel_and_reuse() -> None:
+    print("cancel/failure drains staging; slots are safe to reuse:")
+    env = make_pipeline()
+    write_node(env)
+    kv_host = env.pools[PoolName.KV].host_pool
+    mamba_host = env.pools[PoolName.MAMBA].host_pool
+    beliefs_before = len(env.cache.storage_existence_cache)
+
+    req, read_kv, read_mamba, read_xfers, results, planned = stage_fetch(env)
+    check("fetch completed before the cancel", planned)
+    env.pipeline.release_staged_hold(req.cache_request_handle, reason="abort")
+    check(
+        "cancel drops the staged plan",
+        req.cache_request_handle not in env.pipeline.staged_prefetches,
+    )
+    check(
+        "cancel frees KV and Mamba staging",
+        int(read_kv[0]) in kv_host.free_tokens
+        and int(read_mamba[0]) in mamba_host.free_tokens,
+    )
+    check(
+        "cancel publishes no belief",
+        len(env.cache.storage_existence_cache) == beliefs_before,
+    )
+    check(
+        "cancel surfaces no prefix",
+        len(req.prefix_indices) == 0
+        and not env.pipeline.ongoing_buffer_load_back,
+    )
+
+    # Reuse the very slots the cancelled fetch held, with new (hashed) content.
+    new_hashes = ["n0", "n1", "n2"]
+    env.cache.storage_existence_cache = StorageExistenceCache()
+    env.tree.hash_values = list(new_hashes)
+    env.devices[PoolName.KV].data[0:NUM_TOKENS] = 9
+    env.devices[PoolName.MAMBA].data[SOURCE_MAMBA_SLOT] = 7
+    write_node(env)
+    req, read_kv, read_mamba, read_xfers, results, planned = stage_fetch(
+        env, hashes=new_hashes
+    )
+    check("second fetch reuses the drained staging", planned)
+    loaded = load_back(env, req)
+    env.pipeline.try_finish_load_back(-1)
+    check("second load-back succeeds", loaded is not None)
+    check(
+        "reused slots restore new KV content",
+        torch.equal(
+            env.devices[PoolName.KV].data[env.controller.last_load],
+            torch.full((NUM_TOKENS, 4), 9, dtype=torch.uint8),
+        ),
+    )
+    check(
+        "reused slots restore new recurrent content",
+        torch.equal(
+            env.devices[PoolName.MAMBA].data[int(req.kv.mamba_pool_idx)],
+            torch.full((8,), 7, dtype=torch.uint8),
+        ),
+    )
+
+
+def test_admission_pressure() -> None:
+    print("recurrent pressure defers without charging or leaking:")
+    env = make_pipeline()
+    write_node(env)
+    req, read_kv, read_mamba, read_xfers, results, planned = stage_fetch(env)
+    handle = req.cache_request_handle
+    alloc = env.cache.req_to_token_pool.mamba_allocator
+    saved_free = list(alloc.pool.free)
+    alloc.pool.free = []
+
+    check("deferred load-back returns None", load_back(env, req) is None)
+    check("deferral is visible to the scheduler", req._staged_admission_deferred)
+    check(
+        "deferral keeps the staged plan and estimate",
+        handle in env.pipeline.staged_prefetches
+        and req.host_hit_length == NUM_TOKENS
+        and req.staged_prefetch_plan is not None,
+    )
+    check(
+        "deferral charges no budget and binds no slot",
+        req.kv.mamba_pool_idx is None and alloc.pool.free == [],
+    )
+    check(
+        "deferral keeps the source staging leased",
+        int(read_kv[0]) not in env.pools[PoolName.KV].host_pool.free_tokens
+        and len(env.pipeline.ongoing_buffer_load_back) == 0,
+    )
+
+    alloc.pool.free = saved_free
+    loaded = load_back(env, req)
+    check("retry succeeds after a slot is released", loaded is not None)
+    env.pipeline.try_finish_load_back(-1)
+
+    # Bounded retry: exhausting it drops the hold and falls back to recompute.
+    env2 = make_pipeline()
+    write_node(env2)
+    req2, read_kv2, read_mamba2, _, _, planned = stage_fetch(env2)
+    env2.pipeline.max_staged_admission_defers = 1
+    alloc2 = env2.cache.req_to_token_pool.mamba_allocator
+    alloc2.pool.free = []
+    check("exhausted retry returns None", load_back(env2, req2) is None)
+    check(
+        "exhausted retry releases the hold",
+        req2.cache_request_handle not in env2.pipeline.staged_prefetches,
+    )
+    check(
+        "fallback clears every charged field",
+        req2.staged_prefetch_plan is None
+        and req2.host_hit_length == 0
+        and req2.swa_host_hit_length == 0
+        and req2.mamba_host_hit_length == 0
+        and req2.storage_hit_length == 0,
+    )
+    check(
+        "fallback drains staging without a reservation",
+        int(read_kv2[0]) in env2.pools[PoolName.KV].host_pool.free_tokens
+        and int(read_mamba2[0]) in env2.pools[PoolName.MAMBA].host_pool.free_tokens
+        and alloc2.pool.free == [],
+    )
+    check("fallback is logged as a deferral", bool(env2.cache.deferred))
+
+    # A hit that did not stage the recurrent checkpoint is not credited.
+    env3 = make_pipeline()
+    write_node(env3)
+    req3, read_kv3, _, _, _, planned = stage_fetch(env3, include_mamba=False)
+    check(
+        "KV-only hit carries no recurrent slot",
+        planned and req3.staged_prefetch_plan.mamba_slots == 0,
+    )
+    env3.pipeline.max_staged_admission_defers = 1
+    check("missing recurrent state defers admission", load_back(env3, req3) is None)
+    check(
+        "missing recurrent state falls back without credit or leak",
+        req3.cache_request_handle not in env3.pipeline.staged_prefetches
+        and req3.host_hit_length == 0
+        and req3.mamba_host_hit_length == 0
+        and int(read_kv3[0]) in env3.pools[PoolName.KV].host_pool.free_tokens
+        and not env3.pipeline.ongoing_buffer_load_back,
+    )
+
+
+def _load_scheduler_methods():
+    tree = ast.parse((ROOT / "srt/managers/scheduler.py").read_text())
+    cls = next(n for n in tree.body if getattr(n, "name", None) == "Scheduler")
+    wanted = {"_fsched_staged_eligible", "_fsched_eligible_waiting"}
+    cls.body = [n for n in cls.body if getattr(n, "name", None) in wanted]
+    cls.bases = []
+    cls.decorator_list = []
+    module = ast.Module(
+        body=ast.parse("from __future__ import annotations").body + [cls],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(module)
+    env = {"__name__": "scheduler_under_test"}
+    exec(compile(module, "scheduler.py", "exec"), env)
+    return env["Scheduler"]
+
+
+class _Eligibility:
+    def __init__(self, available=4, evictable=0, pending=(), supports=True):
+        self.available = available
+        self.evictable = evictable
+        self.pending = set(pending)
+        self._supports = supports
+
+    def has_ongoing_prefetch(self, handle):
+        return handle in self.pending
+
+    def supports_mamba(self):
+        return self._supports
+
+    def mamba_evictable_size(self):
+        return self.evictable
+
+
+class _Alloc:
+    def __init__(self, available=4):
+        self.available = available
+
+    def schedulable_available_size(self):
+        return self.available
+
+
+class _Sched:
+    def __init__(self, eligible, fsched=True):
+        self.fsched = object() if fsched else None
+        self.enable_hicache_storage = True
+        self.tree_cache = eligible
+        self.req_to_token_pool = types.SimpleNamespace(
+            mamba_allocator=_Alloc(eligible.available)
+        )
+
+    # Bound after the methods are loaded from the patched scheduler source.
+    _fsched_staged_eligible = None
+    _fsched_eligible_waiting = None
+
+
+def test_fsched_eligibility() -> None:
+    print("fsched eligibility/ownership:")
+    Scheduler = _load_scheduler_methods()
+    _Sched._fsched_staged_eligible = Scheduler._fsched_staged_eligible
+    _Sched._fsched_eligible_waiting = Scheduler._fsched_eligible_waiting
+    req = FakeReq()
+    req.mamba_host_hit_length = 1
+
+    eligible = _Eligibility(available=4, pending={req.cache_request_handle})
+    check(
+        "pending storage I/O leaves the candidate out of the auction",
+        not Scheduler._fsched_staged_eligible(_Sched(eligible), req),
+    )
+    eligible.pending.clear()
+    check(
+        "eligibility resumes after the I/O completes",
+        Scheduler._fsched_staged_eligible(_Sched(eligible), req),
+    )
+
+    eligible.available = 0
+    check(
+        "unavailable recurrent slots defer the candidate",
+        not Scheduler._fsched_staged_eligible(_Sched(eligible), req),
+    )
+    eligible.evictable = 2
+    check(
+        "released/evictable slots restore eligibility",
+        Scheduler._fsched_staged_eligible(_Sched(eligible), req),
+    )
+    req.kv.holds_mamba = True
+    req.mamba_host_hit_length = 99
+    eligible.evictable = 0
+    check(
+        "a continuing chunk owns its slot and stays eligible",
+        Scheduler._fsched_staged_eligible(_Sched(eligible), req),
+    )
+
+    unrelated = FakeReq("r2")
+    other = FakeReq("r3")
+    other.mamba_host_hit_length = 99
+    eligible.available = 4
+    eligible.pending = {other.cache_request_handle}
+    sched = _Sched(eligible)
+    waiting = [other, unrelated]
+    check(
+        "an ineligible head does not stall unrelated candidates",
+        Scheduler._fsched_eligible_waiting(sched, waiting) == [unrelated],
+    )
+    check(
+        "native path keeps the full queue when fsched is off",
+        Scheduler._fsched_eligible_waiting(_Sched(eligible, fsched=False), waiting)
+        == waiting,
+    )
+
+    source = (ROOT / "srt/managers/scheduler.py").read_text()
+    check(
+        "scheduler wiring: trial fsched guard, eligibility filter, staged continue",
+        'hicache_host_memory_mode == "buffer_only"' in source
+        and "self._fsched_eligible_waiting(" in source
+        and "staged_defer" in source
+        and "and buffer_pipeline is not None" in source,
+    )
+    production_guard = (
+        "and not self.enable_hierarchical_cache and not self.enable_hisparse"
+    )
+    trial_guard = (
+        'hicache_host_memory_mode == "buffer_only"'
+        "\n                        and get_memory().hicache_storage_backend"
+    )
+    check(
+        "fsched guard is exactly one of the two profiles",
+        (production_guard in source) != (trial_guard in source),
+    )
+    if production_guard in source:
+        check("production fsched guard untouched", True)
+
+
+def test_admission_charge() -> None:
+    print("recurrent admission charge (no double charge on continuation):")
+    tree = ast.parse((ROOT / "srt/managers/schedule_policy.py").read_text())
+    cls = next(n for n in tree.body if getattr(n, "name", None) == "PrefillAdder")
+    cls.body = [
+        n for n in cls.body if getattr(n, "name", None) == "_mamba_gap_budget_for_req"
+    ]
+    cls.bases = []
+    cls.decorator_list = []
+    module = ast.Module(
+        body=ast.parse("from __future__ import annotations").body + [cls],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(module)
+    env = {"__name__": "policy_under_test"}
+    exec(compile(module, "schedule_policy.py", "exec"), env)
+    adder = env[cls.name].__new__(env[cls.name])
+    adder._mamba_slot_cost = 16
+
+    req = FakeReq()
+    req.mamba_host_hit_length = 1
+    check(
+        "fresh admission reserves the request slot and the host copy",
+        adder._mamba_gap_budget_for_req(req, include_host_hit=True) == 32,
+    )
+    check(
+        "request-state reservation without the host copy",
+        adder._mamba_gap_budget_for_req(req) == 16,
+    )
+    req.kv.holds_mamba = True
+    check(
+        "continuing chunk does not re-charge its owned slot",
+        adder._mamba_gap_budget_for_req(req) == 0,
+    )
+    check(
+        "continuing chunk still charges an unconsumed host hit",
+        adder._mamba_gap_budget_for_req(req, include_host_hit=True) == 16,
+    )
+    adder._mamba_slot_cost = 0
+    req.kv.holds_mamba = False
+    check("no mamba pool means no charge", adder._mamba_gap_budget_for_req(req, include_host_hit=True) == 0)
+
+
+def main() -> int:
+    try:
+        test_round_trip()
+        test_side_state_hole()
+        test_cancel_and_reuse()
+        test_admission_pressure()
+        test_fsched_eligibility()
+        test_admission_charge()
+    finally:
+        for directory in _TEMP_DIRS:
+            shutil.rmtree(directory, ignore_errors=True)
+    print(f"\n{_CHECKS - len(_FAILURES)}/{_CHECKS} checks passed.")
+    if _FAILURES:
+        print("FAILED:\n  - " + "\n  - ".join(_FAILURES))
+        return 1
+    print("HiCache disk lifecycle checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
