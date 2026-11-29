@@ -144,7 +144,7 @@ part of the rollback.
 | [63](../patches/63-batch-heading-underline.md) | Underline the leading mixed, decode and prefill batch headings | Live. Existing field colors and structured events stay unchanged. `SGLANG_QWEN4_STATUS_COLOR=0` keeps headings plain. |
 | [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
 | [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
-| [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. `tests/check_hicache_disk.py` runs against the real file backend (94 checks). |
+| [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. `tests/check_hicache_disk.py` runs against the real file backend (101 checks). |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
@@ -171,6 +171,7 @@ The trial serving shape adds these flags to the production NEXTN
 --enable-hierarchical-cache --hicache-host-memory-mode buffer_only
 --hicache-storage-backend file --hicache-size 3
 --hicache-write-policy write_through
+--enable-metrics
 ```
 
 `--hicache-size 3` is a 3 GB host staging pool, not a smaller device pool:
@@ -194,9 +195,38 @@ All three arms must return the 24 greedy IDs whose compact JSON SHA-256 is
 (the verified native reference), the cold arms zero cached tokens and the
 device arm `device:1984, host:0, storage:0`, each with positive
 `spec_verify_ct`. The script prints both raw ID lists and the first differing
-index on a mismatch; it does not retry to make a failure disappear. The CPU
-gate for the trial lifecycle is
+index on a mismatch; it does not retry to make a failure disappear.
+
+The disk-only arm uses the same fixture and needs `--enable-metrics` on the
+trial server (the drain is read from `/metrics`). Start with an empty
+`SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR`; the arm refuses a non-empty store
+instead of deleting anything:
+
+```sh
+HICACHE_TRIAL_CONTAINER=<trial-container> HICACHE_STORAGE_DIR=/storage \
+    python3 tests/live_hicache_short_parity.py --disk --out disk.json
+```
+
+It sends one cold request, waits until `sglang:hicache_host_used_tokens` is 0
+and the compound file record is stable, requires 31 KV pages plus at least
+one Mamba and one indexer file with `sglang:backuped_tokens_total >= 1984`
+and `sglang:hicache_backup_dropped_tokens_total == 0`, posts
+`/flush_cache` (private GPU eviction, which must leave the files alone), then
+repeats the request. The repeat must report
+`storage:1984, host:0, device:0` with the same 24 IDs and positive
+`spec_verify_ct`, and a second drain must return the host pool to 0 with no
+unfulfilled prefetch tokens. The trial lifecycle CPU gate is
 `TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk`.
+
+The first real run of this arm left the store empty. The finished insert was
+floored to zero by a Mamba component boundary with no tracked checkpoint, so
+the cached node was never hit-checked and no backup was requested; patch 66
+item 5 clamps the finished insert to the adopted chunked-prefill prefix.
+Measured on 2026-11-29 (private trial, full 524,288-token device pool): store
+0 files before the cold request, 31 KV + 1 Mamba + 31 indexer files after
+5.0 s of drain, `backuped_tokens_total` 1,984, host staging back to 0, then
+`/flush_cache` in 0.9 s with all 63 files intact and a storage-only repeat
+in 1.6 s (`storage:1984`, host/device 0, same IDs, 10 verifications).
 
 ## Prerequisites
 

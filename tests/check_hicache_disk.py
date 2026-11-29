@@ -33,7 +33,10 @@ Covered here (VAL-SHORT-003 / VAL-SHORT-004):
     the auction while unrelated runnable candidates stay eligible, deferred
     probes are still polled (and rejoin when they finish), an all-deferred
     queue runs no auction, and a continuing chunk keeps its already-owned
-    slot without a re-charge.
+    slot without a re-charge;
+  * finished request: a component floor below the adopted chunked-prefill
+    prefix is clamped up, so the write-through hit-check still runs for the
+    cached node and the tail free stops above the rows the tree owns.
 """
 
 from __future__ import annotations
@@ -1635,6 +1638,59 @@ def test_admission_charge() -> None:
     check("no mamba pool means no charge", adder._mamba_gap_budget_for_req(req, include_host_hit=True) == 0)
 
 
+def test_finished_protected_prefix() -> None:
+    print("finished insert keeps the adopted prefix:")
+    defs = load_defs(
+        "sglang.srt.mem_cache.unified_radix_cache_finish",
+        ROOT / "srt/mem_cache/unified_radix_cache.py",
+        ["_protect_finished_cache_len"],
+    )
+    clamp = defs._protect_finished_cache_len
+    check(
+        "a zero component floor keeps the adopted chunked-prefill prefix",
+        clamp(0, 1984, 2008) == 1984,
+        f"got {clamp(0, 1984, 2008)}",
+    )
+    check(
+        "a shorter recurrent boundary keeps the adopted prefix",
+        clamp(1792, 1984, 2008) == 1984,
+        f"got {clamp(1792, 1984, 2008)}",
+    )
+    check(
+        "a longer component boundary stays, bounded by the owned span",
+        clamp(2048, 1984, 2008) == 2008,
+        f"got {clamp(2048, 1984, 2008)}",
+    )
+    check(
+        "a request with no adopted prefix keeps its component floor",
+        clamp(1024, 0, 2008) == 1024,
+        f"got {clamp(1024, 0, 2008)}",
+    )
+    check("an empty owned span stays empty", clamp(0, 0, 0) == 0)
+    source = (ROOT / "srt/mem_cache/unified_radix_cache.py").read_text()
+    call = "effective_cache_len = _protect_finished_cache_len("
+    finished_at = source.index("def cache_finished_req(")
+    unfinished_at = source.index("def cache_unfinished_req(")
+    check(
+        "only the finished-request insert calls the clamp",
+        source.count(call) == 1
+        and finished_at < source.index(call) < unfinished_at,
+    )
+    names = {
+        node.name
+        for node in ast.parse(source).body
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+    }
+    check(
+        "the clamp keeps the surrounding module definitions",
+        {"_protect_finished_cache_len", "_OngoingWriteThrough", "UnifiedRadixCache"}
+        <= names
+        and source.count("class _OngoingWriteThrough(NamedTuple):") == 1
+        and source.count("# Truncate if needed") == 1,
+        f"missing {names ^ {'_protect_finished_cache_len', '_OngoingWriteThrough', 'UnifiedRadixCache'}}",
+    )
+
+
 def main() -> int:
     try:
         test_round_trip()
@@ -1645,6 +1701,7 @@ def main() -> int:
         test_admission_pressure()
         test_fsched_eligibility()
         test_admission_charge()
+        test_finished_protected_prefix()
     finally:
         for directory in _TEMP_DIRS:
             shutil.rmtree(directory, ignore_errors=True)

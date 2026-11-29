@@ -49,6 +49,21 @@ pieces needed for a Mamba hybrid prefix were missing:
    `defer_staged_admission` keeps the staged hold for a bounded number of
    retries, charges nothing while deferred, then drops the hold, clears the
    plan and every charged field, and recomputes from scratch.
+5. **Finish keeps the adopted prefix.** The first real write-through run left
+   the file store empty. Tracing the scheduler process showed why: chunked
+   prefill inserts the span and records it as `req.kv.cache_protected_len`,
+   but at finish `MambaComponent.prepare_for_caching_req` returns
+   `mamba_last_track_seqlen`, which is `None` for a request that decoded
+   without crossing a tracked checkpoint boundary. The component floor then
+   shortened the finished insert to **zero**, so `cache_finished_req` never
+   re-walked the node the tree already owned: `_inc_hit_count_and_check`
+   never ran for it, no `BackupKV` action was emitted, and no intent, D2H,
+   storage write or file followed. The clamp
+   `_protect_finished_cache_len` now floors the finished insert at
+   `req.kv.cache_protected_len` (bounded by the owned span). The finished
+   insert walks the cached prefix again and the write-through backup fires;
+   the tail free also stops above rows the tree owns instead of releasing
+   them.
 
 The CPU gate is one command that replays both profiles:
 
@@ -75,7 +90,10 @@ deferring without charge or reservation, bounded fallback, the one-time
 request-slot plus node-copy debit on a fresh staged hit, the redundant node
 copy freed only at the fill ack, and fsched eligibility/ownership including
 probe polling for a deferred candidate, the empty-auction path, and the
-continuing-chunk no-double-charge rule.
+continuing-chunk no-double-charge rule; and the finished-insert clamp, which
+keeps an adopted prefix over a zero or shorter component floor, leaves an
+uncached request alone, and is wired only into `cache_finished_req` with the
+surrounding module definitions intact.
 
 Not covered here: GPU numerics of the restored state, and multi-window
 streaming. Both stay on the milestone's GPU gate.

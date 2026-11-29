@@ -29,6 +29,15 @@ cold arms report zero cached tokens, and the third reports
 `device: 1984, host: 0, storage: 0` with real draft verification. Any
 mismatch is printed with the raw IDs and the first differing index; this
 script never retries until it passes.
+
+`--disk` runs the disk-only arm instead: one cold request, wait until every
+staging lease is drained and the compound file record is written and
+acknowledged, `/flush_cache` (private GPU eviction that must leave the files
+alone), then the same request again. It must report
+`storage: 1984, host: 0, device: 0` with the same 24 IDs and real NEXTN
+verification. The server needs `--enable-metrics` and a fresh file store;
+`HICACHE_STORAGE_DIR` (host-reachable) or `HICACHE_TRIAL_CONTAINER` names the
+store to count.
 """
 from __future__ import annotations
 
@@ -44,11 +53,24 @@ import urllib.request
 
 URL = os.environ.get("SGLANG_URL", "http://127.0.0.1:18038")
 CONTAINER = os.environ.get("HICACHE_TRIAL_CONTAINER", "")
+STORAGE_DIR = os.environ.get("HICACHE_STORAGE_DIR", "")
 REFERENCE = "d278073d061aee2c8b340da75d11962b12f1894b436c04ee1bf6bd74aab0cdde"
 PROMPT_IDS = random.Random(1771).choices(range(256, 12000), k=1985)
 PROMPT_SHA256 = hashlib.sha256(
     json.dumps(PROMPT_IDS, separators=(",", ":")).encode()
 ).hexdigest()
+KV_PAGES = 31
+POOLS = ("kv", "mamba", "indexer")
+METRIC_KEYS = (
+    "sglang:backuped_tokens_total",
+    "sglang:hicache_backup_dropped_tokens_total",
+    "sglang:hicache_host_used_tokens",
+    "sglang:hicache_host_total_tokens",
+    "sglang:prefetched_tokens_total",
+    "sglang:storage_prefetch_hit_tokens_total",
+    "sglang:storage_prefetch_unfulfilled_tokens_total",
+    "sglang:storage_prefetch_deferred_tokens_total",
+)
 
 
 def post(path: str, payload: dict, timeout: int = 120) -> dict:
@@ -80,6 +102,103 @@ def get(path: str, timeout: int = 15):
         return json.loads(subprocess.check_output(args, timeout=timeout + 5))
     with urllib.request.urlopen(URL + path, timeout=timeout) as response:
         return json.loads(response.read())
+
+
+def get_text(path: str, timeout: int = 15) -> str:
+    if CONTAINER:
+        args = [
+            "docker", "exec", CONTAINER,
+            "curl", "--noproxy", "*", "-fsS", "--max-time", str(timeout),
+            URL + path,
+        ]
+        return subprocess.check_output(args, timeout=timeout + 5).decode()
+    with urllib.request.urlopen(URL + path, timeout=timeout) as response:
+        return response.read().decode()
+
+
+def post_raw(path: str, timeout: int = 120) -> str:
+    if CONTAINER:
+        args = [
+            "docker", "exec", CONTAINER,
+            "curl", "--noproxy", "*", "-fsS", "--max-time", str(timeout),
+            "-X", "POST", URL + path,
+        ]
+        return subprocess.check_output(args, timeout=timeout + 15).decode()
+    request = urllib.request.Request(URL + path, data=b"", method="POST")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read().decode()
+
+
+def metrics() -> dict:
+    values: dict[str, float] = {}
+    for line in get_text("/metrics").splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        name = line.split("{", 1)[0].split(" ", 1)[0]
+        if name in METRIC_KEYS:
+            try:
+                values[name] = values.get(name, 0.0) + float(line.rsplit(" ", 1)[1])
+            except ValueError:
+                continue
+    return values
+
+
+def storage_files() -> list[str]:
+    if CONTAINER:
+        out = subprocess.check_output(
+            ["docker", "exec", CONTAINER, "ls", "-1", STORAGE_DIR or "/storage"],
+            timeout=30,
+        ).decode()
+        names = out.split()
+    else:
+        names = os.listdir(STORAGE_DIR)
+    return sorted(
+        name for name in names if name.endswith(".bin") and not name.startswith(".")
+    )
+
+
+def classify(names: list[str]) -> dict[str, int]:
+    counts = {pool: 0 for pool in POOLS}
+    for name in names:
+        stem = name[: -len(".bin")]
+        for pool in POOLS[1:]:
+            if f".{pool}" in stem:
+                counts[pool] += 1
+                break
+        else:
+            counts["kv"] += 1
+    counts["total"] = len(names)
+    return counts
+
+
+def wait_drain(label: str, timeout: float, require_files: bool = True) -> dict:
+    """Wait until the file record is stable and every staging lease is freed."""
+    deadline = time.monotonic() + timeout
+    samples: list[dict] = []
+    stable = 0
+    last = None
+    while time.monotonic() < deadline:
+        counts = classify(storage_files())
+        sample = {"at": round(time.monotonic(), 2), "counts": counts, "metrics": metrics()}
+        samples.append(sample)
+        key = (counts["kv"], counts["mamba"], counts["indexer"])
+        stable = stable + 1 if key == last and key[0] > 0 else 0
+        last = key
+        drained = (
+            sample["metrics"].get("sglang:hicache_host_used_tokens", 0) == 0
+            and stable >= 2
+            and (counts["total"] > 0 or not require_files)
+        )
+        print(json.dumps({"drain": label, **sample, "stable": stable}), flush=True)
+        if drained:
+            return {"drained": True, "counts": counts, "metrics": sample["metrics"], "samples": samples[-4:]}
+        time.sleep(1.0)
+    return {
+        "drained": False,
+        "counts": classify(storage_files()),
+        "metrics": metrics(),
+        "samples": samples[-6:],
+    }
 
 
 def request(salt: str, expected_cached: int, label: str, prefix: str):
@@ -133,10 +252,112 @@ def request(salt: str, expected_cached: int, label: str, prefix: str):
     return row, problems
 
 
+def disk_arm(args) -> tuple[dict, list[str]]:
+    """Cold write-through, drain, private GPU eviction, disk-only restore."""
+    if not CONTAINER and not STORAGE_DIR:
+        return {}, [
+            "--disk needs HICACHE_TRIAL_CONTAINER or HICACHE_STORAGE_DIR "
+            "to count the file store"
+        ]
+    problems: list[str] = []
+    result: dict = {}
+    initial = classify(storage_files())
+    result["initial_counts"] = initial
+    if initial["total"]:
+        return result, [f"file store is not empty at start: {initial}"]
+
+    cold, cold_problems = request("disk-a", 0, "disk_cold_a", args.salt_prefix)
+    result["cold"] = cold
+    problems.extend(f"cold: {p}" for p in cold_problems)
+
+    backup = wait_drain("backup", args.drain_timeout)
+    result["backup"] = backup
+    counts = backup["counts"]
+    if not backup["drained"]:
+        problems.append(f"backup never drained (files={counts})")
+    if counts["kv"] != KV_PAGES:
+        problems.append(f"kv files={counts['kv']} != {KV_PAGES}")
+    if counts["mamba"] < 1 or counts["indexer"] < 1:
+        problems.append(f"compound record incomplete: {counts}")
+    met = backup["metrics"]
+    if met.get("sglang:hicache_backup_dropped_tokens_total", 0) != 0:
+        problems.append(
+            "backup dropped tokens="
+            f"{met.get('sglang:hicache_backup_dropped_tokens_total')}"
+        )
+    if met.get("sglang:backuped_tokens_total", 0) < 1984:
+        problems.append(
+            "acknowledged backuped_tokens="
+            f"{met.get('sglang:backuped_tokens_total')} < 1984"
+        )
+    if met.get("sglang:hicache_host_used_tokens") != 0:
+        problems.append("host staging still allocated after the write drain")
+
+    files_before = storage_files()
+    started = time.monotonic()
+    flush = post_raw("/flush_cache?timeout=60")
+    files_after = storage_files()
+    eviction = {
+        "seconds": round(time.monotonic() - started, 2),
+        "response": flush.strip(),
+        "files_before": len(files_before),
+        "files_after": len(files_after),
+        "storage_intact": files_before == files_after,
+    }
+    result["eviction"] = eviction
+    print(json.dumps({"eviction": eviction}), flush=True)
+    if "Cache flushed" not in flush:
+        problems.append(f"/flush_cache did not report success: {flush!r}")
+    if not eviction["storage_intact"]:
+        problems.append("private GPU eviction changed the file record")
+
+    restore, restore_problems = request("disk-a", 1984, "disk_a", args.salt_prefix)
+    result["restore"] = restore
+    problems.extend(f"disk: {p}" for p in restore_problems)
+    details = restore["cached_tokens_details"]
+    if details.get("storage") != 1984:
+        problems.append(
+            f"disk: cached_tokens_details.storage={details.get('storage')} != 1984"
+        )
+    for tier in ("host", "device"):
+        if int(details.get(tier, 0)):
+            problems.append(
+                f"disk: cached_tokens_details.{tier}={details.get(tier)} != 0"
+            )
+
+    after = wait_drain("restore", min(args.drain_timeout, 120.0))
+    result["restore_drain"] = after
+    if not after["drained"]:
+        problems.append("restore never drained")
+    met = after["metrics"]
+    if met.get("sglang:hicache_host_used_tokens") != 0:
+        problems.append("host staging still allocated after the restore drain")
+    if met.get("sglang:storage_prefetch_unfulfilled_tokens_total", 0) > 0:
+        problems.append("unfulfilled storage prefetch tokens > 0")
+    if met.get("sglang:storage_prefetch_hit_tokens_total", 0) < 1984:
+        problems.append("no storage prefetch hit recorded")
+    final = classify(storage_files())
+    if final["total"] != counts["total"]:
+        problems.append(f"restore changed the file record: {counts} -> {final}")
+    result["final_counts"] = final
+    return result, problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--salt-prefix", default="")
     parser.add_argument("--out", default="")
+    parser.add_argument(
+        "--disk",
+        action="store_true",
+        help="run the disk-only arm (cold, drain, eviction, storage hit)",
+    )
+    parser.add_argument(
+        "--drain-timeout",
+        type=float,
+        default=180.0,
+        help="seconds to wait for each staging drain",
+    )
     args = parser.parse_args()
 
     config = get("/server_info")
@@ -186,6 +407,46 @@ def main() -> int:
         server.get("speculative_num_draft_tokens"),
     ] != [3, 1, 4]:
         problems.append("NEXTN 3/1/4 not resolved")
+
+    if args.disk:
+        if config.get("enable_metrics") is not True:
+            problems.append(
+                "server_info enable_metrics is not true; the disk drain needs /metrics"
+            )
+        if config.get("hicache_write_policy") != "write_through":
+            problems.append(
+                "server_info hicache_write_policy="
+                f"{config.get('hicache_write_policy')!r} != 'write_through'"
+            )
+        disk_result, disk_problems = disk_arm(args)
+        problems.extend(disk_problems)
+        result = {
+            "fixture": {
+                "input_ids": "random.Random(1771).choices(range(256, 12000), k=1985)",
+                "prompt_sha256": PROMPT_SHA256,
+                "sampling_seed": 1234,
+                "temperature": 0,
+                "max_new_tokens": 24,
+            },
+            "reference_sha256": REFERENCE,
+            "server_info": server,
+            "mode": "disk",
+        }
+        result.update(disk_result)
+        result["problems"] = problems
+        if args.out:
+            with open(args.out, "x") as handle:
+                json.dump(result, handle, indent=1)
+            print(f"RESULT {args.out}", flush=True)
+        if problems:
+            print("DISK FAIL: " + "; ".join(problems), flush=True)
+            return 1
+        print(
+            "DISK OK: cold write-through drained to a compound record; "
+            "private eviction kept it; storage-only 1984 with identical 24 IDs",
+            flush=True,
+        )
+        return 0
 
     arms = {}
     for salt, label, cached in (

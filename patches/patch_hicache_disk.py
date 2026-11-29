@@ -751,6 +751,56 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
         ),
     )
 
+    # ---- unified_radix_cache.py: keep the adopted prefix on finish ----
+    # A chunked-prefill insert adopts its span and records it as
+    # req.kv.cache_protected_len. At finish a component floor (a Mamba
+    # checkpoint that did not advance during decode) can shorten the finished
+    # span below that prefix -- to zero on the real short fixture. That skipped
+    # the write-through hit-check for the already-cached node (no storage
+    # backup ever ran) and moved the tail free below rows the tree owns.
+    patch_file(
+        cache,
+        (
+            "class _OngoingWriteThrough(NamedTuple):\n",
+            "def _protect_finished_cache_len(\n"
+            "    effective_cache_len: int, protected_len: int, total_len: int\n"
+            ") -> int:\n"
+            '    """Never shorten a finished insert below the already-cached prefix.\n'
+            "\n"
+            "    A chunked-prefill insert adopts its span into the tree and records\n"
+            "    that length as ``cache_protected_len``. At finish a component floor\n"
+            "    (for example a Mamba checkpoint that did not advance during decode)\n"
+            "    may report a shorter boundary, or zero. Truncating below the\n"
+            "    adopted prefix would skip the write-through hit-check for the node\n"
+            "    that is already cached and let the tail free release KV rows the\n"
+            "    tree owns. Clamp to the protected prefix so the finished insert\n"
+            "    re-walks the cached span and its ownership stays intact.\n"
+            '    """\n'
+            "    total_len = max(0, total_len)\n"
+            "    protected_len = min(max(0, protected_len), total_len)\n"
+            "    return max(min(effective_cache_len, total_len), protected_len)\n"
+            "\n"
+            "\n"
+            "class _OngoingWriteThrough(NamedTuple):\n",
+        ),
+    )
+    patch_file(
+        cache,
+        (
+            "            # Truncate if needed; the tail free is deferred and batched with\n",
+            "            # The finished insert must re-walk the prefix chunked prefill\n"
+            "            # already adopted, or a shorter component floor skips the\n"
+            "            # write-through hit-check for the cached node and frees its rows.\n"
+            "            effective_cache_len = _protect_finished_cache_len(\n"
+            "                effective_cache_len,\n"
+            "                req.kv.cache_protected_len,\n"
+            "                len(token_ids),\n"
+            "            )\n"
+            "\n"
+            "            # Truncate if needed; the tail free is deferred and batched with\n",
+        ),
+    )
+
     # ---- schedule_policy.py: charge the staged recurrent slot ----
     policy = src / "managers/schedule_policy.py"
     patch_file(
