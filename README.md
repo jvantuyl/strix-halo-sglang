@@ -88,10 +88,18 @@ the separate ~51 GB read-only PLE table.
 
 Verified on 2026-11-29 with exact 24-output-token parity against fresh cold
 runs at 1,984, 95,936 and 262,080 cached tokens restored from `storage` only,
-and zero host-owned prefixes after drain. The streamed 96k and full-context
-cases kept pinned staging at 81,649,680 B under the 512 MiB cap. Production
-rollout, throughput and restart/reboot durability were not tested and are not
-changed by this work.
+and zero host-owned prefixes after drain. These are fixed synthetic fixtures:
+exact parity qualifies the disk path for those inputs, not general output
+equivalence for arbitrary prompts. The streamed 96k and full-context cases
+kept pinned staging at 81,649,680 B under the 512 MiB cap.
+
+A separately approved production rollout is live on this host as of
+2026-11-29: an opt-in `hicache-trial` image loaded by a `zz-` drop-in ordered
+after `99-release65.conf`. Its smoke check covered a compound disk write and
+the audited short fixture's cold and device arms; production was not flushed
+and no storage-only restore ran there. Throughput and restart/reboot
+durability remain unverified. See
+[the runbook](docs/RUNNING_QWEN38.md#measured-production-checks-and-scope-limits-2026-11-29).
 
 ## Quickstart
 

@@ -155,13 +155,15 @@ is pure Triton upstream and runs unmodified.
 
 ### HiCache trial: private build and launch
 
-The disk HiCache work is opt-in and never part of the production image or a
-systemd deployment. Production `strix-halo-sglang:dev` keeps native prefix
-caching only; the production Dockerfile step only asserts that the trial
-changes are absent, while `hicache-trial` applies the trial fences and
-helpers. Building or running the trial does not change
-production tags, unit files, drop-ins or the running service, and no
-production rollout is implied by this work.
+The disk HiCache work is opt-in. Production `strix-halo-sglang:dev` keeps
+native prefix caching only; the production Dockerfile step only asserts that
+the trial changes are absent, while `hicache-trial` applies the trial fences
+and helpers. Building or running the private trial does not change production
+tags, unit files, drop-ins or the running service. A separately approved
+production rollout exists on this host: it uses its own later-sorting
+site-local drop-in and a `hicache-trial` image
+(see [the launcher section](#hicache-production-launcher-opt-in-default-off))
+and does not make HiCache a default.
 
 Build a separate trial image (the profile name is `hicache-trial`; plain
 `trial` is not a profile):
@@ -285,17 +287,73 @@ read the effective set rather than the base env alone:
   `--schedule-policy fsched --chunked-prefill-size 2048 --enable-mixed-chunk
   --prefill-decode-interval 0` in `QWEN38_EXTRA_ARGS`;
 - `99-release65.conf` overrides the image and heartbeat after it;
-- a final site-local drop-in ordered after `99-release65.conf` (for example
-  `99-hicache-optin.conf`) should set only
-  `SGLANG_IMAGE=strix-halo-sglang:hicache-trial-...` and
-  `QWEN38_HICACHE_ENABLE=1` (plus the mount/store when not using the
-  defaults). Never rewrite `QWEN38_EXTRA_ARGS` or the scheduler knobs.
+- the final site-local drop-in must sort after `99-release65.conf`. Use a
+  `zz-` prefixed name such as the verified `zz-hicache-production.conf`
+  loading `~/.config/qwen38-sglang.env.hicache-production`; a name like
+  `99-hicache-optin.conf` sorts *before* `99-release65.conf` (compare `h`
+  with `r` after the shared `99-` prefix), so release65's image would win
+  and the opt-in would not take effect. The drop-in sets only
+  `SGLANG_IMAGE=<hicache-trial image>` and `QWEN38_HICACHE_ENABLE=1` (plus
+  the mount/store when not using the defaults). Never rewrite
+  `QWEN38_EXTRA_ARGS` or the scheduler knobs.
 
 Verify the ordering with
 `systemctl --user show qwen38-sglang.service -p EnvironmentFiles -p DropInPaths`
 and the resolved values with `systemctl --user show ... -p Environment`.
 `tests/check_qwen_hicache_launcher.py` exercises the default, positive and
 fail-closed boundaries with stubbed Docker/findmnt, without a GPU or service.
+
+#### Validated production order (2026-11-29)
+
+The deployment used exactly that later-sorting name. The readback listed the
+environment files in the order ending `.release65, .hicache-production`, and
+the drop-ins ending `99-release65.conf, zz-hicache-production.conf`; the
+re-exported `QWEN38_EXTRA_ARGS` equalled the `96-fsched57.conf` value
+byte-for-byte. The deployed image was the `hicache-trial` build for commit
+`a9d804e34176a012e2effb9ed361f33da49a3e35`
+(`sha256:78d2dfe0c822afe16a64d61363b3440b639cd5240bf6d69a884c8da17a9b143e`).
+
+#### Measured production checks and scope limits (2026-11-29)
+
+Production was not flushed and no storage-only restore ran there. The live
+verification covered startup, one short compound write-through, and the
+audited short fixture's cold and device arms:
+
+- Startup reused the PLE table and the presharded target/draft. The log
+  reported `HiCacheFile eviction enabled: cap=9663676416 B, watermark=0.90,
+  min_free=536870912 B` and `HiCache staging budget: limit=536870912
+  pinned=81649680 (peak 81649680)`, with zero refusals. `/server_info`
+  reported `fsched`, chunked prefill 2048, mixed chunks, interval 0,
+  hierarchical cache `buffer_only`/file/`write_through`, context 262,144 and
+  `max_total_tokens` 524,288.
+- A 257-ID request wrote through 256 tokens (store 5 -> 14 files: four KV
+  pages, four indexer pages and one Mamba checkpoint; `backuped_tokens_total`
+  384; staging leases 0 after drain). Repeating it reported
+  `cached_tokens: 256` as `device:256, host:0, storage:0`.
+- The audited short fixture (1,985 prompt IDs, 24 greedy tokens) returned
+  the verified reference hash
+  `d278073d061aee2c8b340da75d11962b12f1894b436c04ee1bf6bd74aab0cdde`
+  in both the cold and the 1,984-token device-hit arm, each with 9 spec
+  verifies and 14 of 27 drafts accepted.
+
+These fixtures are fixed synthetic inputs. Matching them qualifies the
+cold/device path for exactly those inputs; it is not a general output
+equivalence claim for arbitrary prompts. One observation outside the fixtures
+is a recorded scope limit, not a demonstrated HiCache correctness defect: on
+an ad-hoc 257-ID prompt, two cold runs were identical, but the deterministic
+256-token device repeat (`device:256, host:0, storage:0`) first differed at
+output index 2 (0-based; `220,220,104980,...` versus `220,220,119073,...`).
+That prompt is not one of the oracle fixtures and the repeat used the device
+tier, so the difference is not attributed to the disk path and remains
+unexplained.
+
+One staging readback also needs care: after the two 1,984-token writes,
+`sglang:hicache_staging_leased_bytes` read 7,667,712 B while the scheduler
+was idle, and the next request returned it to 0. That single delayed-zero
+sample does not show a persistent leak, and it does not prove when the
+release occurred. The bounded statements remain the measured 81,649,680 B
+pinned peak under the 512 MiB cap and the fresh private drains (zero leases
+at a quiescent drain point).
 
 ### HiCache trial: retained on-host launcher and operator sequence
 
@@ -829,6 +887,13 @@ backing peak, while their lease high-waters were 68,390,928 B (M2) and
 peaked at 91.68 GiB VRAM of 96 GiB and the lowest host `MemAvailable` was
 13.32 GiB, 3.32 GiB above the unchanged 10 GiB reserve.
 
+All of these are fixed synthetic fixtures (M1 1,985 IDs, M2 96,000 IDs, M3
+262,081 IDs, plus the 8k bounded check). Exact ID parity is evidence for
+those exact inputs and the restore path, not a general claim that cached and
+uncached decoding agree on arbitrary prompts. The separate production short
+check used the audited M1 fixture's cold and device arms only; it did not
+flush production or exercise a production storage restore.
+
 The CPU gate is the same command for every milestone and replays both build
 profiles against the unchanged pin:
 
@@ -836,13 +901,14 @@ profiles against the unchanged pin:
 TMPDIR=/var/tmp mise exec -- python tests/check_patches.py --test-hicache-disk
 ```
 
-Not verified and not changed by this work: any production rollout or
-enablement, throughput or latency improvement, reboot/restart persistence of
-the L3 store, arbitrary concurrent byte parity, other models or draft
-algorithms, and MTP-off/EAGLE3/FROZEN_KV_MTP configurations (the fsched
-HiCache exception refuses them at startup). Enabling HiCache in production
-remains a separate decision; no default, unit, drop-in or image tag is
-changed by this trial.
+Not verified by the private trial: throughput or latency improvement,
+reboot/restart persistence of the L3 store, arbitrary concurrent byte parity,
+other models or draft algorithms, and MTP-off/EAGLE3/FROZEN_KV_MTP
+configurations (the fsched HiCache exception refuses them at startup). The
+separately approved production rollout is described in
+[the launcher section](#hicache-production-launcher-opt-in-default-off); the
+private trial does not change production defaults, units, drop-ins or image
+tags.
 
 ## Prerequisites
 
