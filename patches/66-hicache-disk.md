@@ -74,24 +74,29 @@ pieces needed for a Mamba hybrid prefix were missing:
    insert walks the cached prefix again and the write-through backup fires;
    the tail free also stops above rows the tree owns instead of releasing
    them.
-6. **Terminal split at the last interior page.** A recurrent checkpoint is
+6. **Terminal split at the restorable page.** A recurrent checkpoint is
    only donated at a prefill extend end, and the pin ends a chunked request's
-   extend at `min(chunk budget, remaining)`. An already-chunked prompt whose
-   length is a page multiple therefore ends its last extend on the full
-   prompt, but a restore can only ask for `page_align(len - 1)`, one page
-   shorter, so no checkpoint existed at the only restorable endpoint (96,000
-   → 95,936 missing; the deepest was 95,232). `PrefillAdder` now routes both
+   extend at `min(chunk budget, remaining)`. A restore can only ask for
+   `page_align(len - 1)`, so a terminal extend that crosses that boundary
+   captures its state at a deeper position than the insert key names (or,
+   for a page-multiple prompt, at the prompt end with the key one page
+   shorter): 96,000 → 95,936 was missing, the deepest was 95,232, and
+   262,081 → 262,080 was captured one token deep. `PrefillAdder` routes both
    seams through `_recurrent_terminal_split`: a chunk continuation with
    remaining tokens in `add_chunked_req`, and admission of a restored request
    whose batch reaches the prompt end in `_select_prefill_admission`. It caps
-   such an extend at the last strictly interior page boundary, leaving the
-   final 64 tokens as their own suffix chunk, and reports the capped chunk as
-   truncated so it is stashed and continued as usual. The helper is inert
-   unless the buffer-only fence in `unified_radix_cache.py` sets
-   `trial_recurrent_terminal_split` (MAMBA is a tree component), so the
-   ordinary path, one-forward prompts, non-aligned prompts, non-terminal
-   chunks and an already-at-boundary restored prefix keep the native chunk;
-   the requested prefix, the token grid and the recurrent reservation are
+   such an extend at `page_align(len - 1)`, leaving the remainder as its own
+   suffix chunk (one page at 96,000, one token at 262,081), and reports the
+   capped chunk as truncated so it is stashed and continued as usual. Besides
+   matching the insertion key, that makes the cold producer's final prefill
+   the same shape the restore processes; the mixed-prefix investigation
+   showed cold and hit can disagree on token two when only the cold final
+   prefill carries the extra positions ([note](../bench/2026-11-28-mixed-prefix-divergence.md)).
+   The helper is inert unless the buffer-only fence in
+   `unified_radix_cache.py` sets `trial_recurrent_terminal_split` (MAMBA is a
+   tree component), so the ordinary path, one-forward prompts, non-terminal
+   chunks and an already-at-boundary prefix keep the native chunk; the
+   requested prefix, the token grid and the recurrent reservation are
    unchanged (the suffix is charged like any continuation).
 7. **A checkpoint publishes only at its capture depth.** The recurrent value
    is a ping-pong slot whose contents are the state after some extend, but
@@ -141,9 +146,11 @@ continuing-chunk no-double-charge rule; the finished-insert clamp, which
 keeps an adopted prefix over a zero or shorter component floor, leaves an
 uncached request alone, and is wired only into `cache_finished_req` with the
 surrounding module definitions intact; the terminal split helper (inert
-without the trial flag, and 96,000 → 95,936 and 8,192 → 8,128 with the final
-page as its own suffix, while non-terminal, non-aligned, one-forward and
-at-boundary requests keep the native chunk) and its two call sites; and the
+without the trial flag; 96,000 → 95,936 and 8,192 → 8,128 with the final
+page as its own suffix, 262,081 → 262,080 with a one-token suffix, and a
+non-aligned 96,032 last chunk capped at its page floor; while non-terminal,
+one-forward and at-boundary requests keep the native chunk) and its two call
+sites; and the
 endpoint depth rule (matching depth published, deeper or absent depth
 rejected with only a donated or int8 copy freed, an existing node's state
 left intact, a KV-only commit, a full request-state release at cleanup, and

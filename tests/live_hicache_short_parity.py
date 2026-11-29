@@ -57,17 +57,34 @@ fresh file store instead (cold, drain, private eviction, storage-only
 `storage: 8128`). The cold arm's 24 IDs are the oracle; there is no stored
 reference for this fixture.
 
+`--fixture full --disk` is the M3 full-context case: 262,081 IDs from
+`random.Random(262081).choices(range(256, 12000), k=262081)` against the full
+262,144-token context and the effective 524,288-token device KV pool. The
+page-aligned span is `page_align(262,081 - 1) = 262,080` (4,095 pages). The
+prompt ends one token past that page floor, so the trial terminal split caps
+the final chunk at 262,080 and runs the last token as its own suffix; the
+recurrent checkpoint is captured at that aligned last position and the cold
+producer's final prefill (one token) has the same shape the restore processes.
+Without the split the chunk ends at 262,081, which is not the depth its
+page-aligned insert key names. The cold arm is the ID oracle and both arms
+must fit prompt + 24 outputs inside 262,144. One full-size store is about
+7-12 GB, so this arm checks the private store filesystem's free space before
+writing and bounds the finished record by a 16 GiB envelope; it never deletes
+anything. The same 512 MiB staging cap applies, with both directions required
+to use more than one window.
+
 The restored token count is not arbitrary: a restore can only land on a
 *recurrent* checkpoint, and the pipeline donates those at prefill extend
 ends. With `fsched` (which pins `chunked_prefill_size=2048`) and NEXTN
 reserving one 64-token page, extends would end on multiples of 1,984 tokens
 (31-page boundaries), leaving a 96,000-ID prompt's page-aligned span
 `page_align(96,000 - 1) = 95,936` without a checkpoint. The trial's terminal
-split therefore caps an already-chunked, page-aligned prompt at the last
-strictly interior page boundary, so the final 64 tokens run as their own
-suffix and the extend ends at 95,936, exactly the span. The cold arm writes
-all 1,500 KV page records (the pages it computed) and a checkpoint at every
-extend end; the restored arm must report `storage: 95,936`. A checkpoint
+split therefore caps an already-chunked prompt at `page_align(len - 1)`, so
+the final 64 tokens of the 96,000 fixture (or the final token of the
+262,081 fixture, whose page floor is 262,080) run as their own suffix and
+the extend ends exactly on the span a restore can ask for. The cold arm
+writes all KV page records (the pages it computed) and a checkpoint at every
+extend end; the restored arm must report the same span. A checkpoint
 captured at a deeper extend end is never published at a shallower insertion
 key (that would key a state one page ahead of its depth), so an unreachable
 endpoint shows up as a shorter restore rather than wrong IDs.
@@ -133,6 +150,30 @@ FIXTURES = {
         "expected_cached": 95936,
         "kv_pages": 1500,
         "reference": None,
+    },
+    # M3: 262,081 IDs at the full 262,144-token context. The prompt is one
+    # token past its 4,095-page span, so the terminal split caps the final
+    # chunk at the page floor 262,080 (the deepest key a restore can ask for)
+    # and runs the last token as a one-token suffix. Capturing at 262,081 and
+    # keying the insert at 262,080 would publish a state from the wrong depth.
+    # The cold arm writes all 4,095 KV page records plus one recurrent
+    # checkpoint per extend end. One namespace is about 7-12 GB, inside the
+    # 16 GiB planning envelope; the free-space check runs before the first
+    # request and the envelope is checked on the finished record.
+    "full": {
+        "seed": 262081,
+        "length": 262081,
+        "span_end": 262080,
+        "chunk_grid": 1984,
+        "endpoint_page": 64,
+        "expected_cached": 262080,
+        "kv_pages": 4095,
+        "reference": None,
+        "context_fits": 262081 + 24,
+        "store_envelope_bytes": 16 * 1024**3,
+        # Measured 96k store is 4.3 GB; the full-size envelope plus the
+        # existing 10 GiB host reserve and staging arena need real headroom.
+        "min_free_bytes": 18 * 1024**3,
     },
 }
 POOLS = ("kv", "mamba", "indexer")
@@ -302,6 +343,23 @@ def storage_sizes() -> dict[str, int]:
     return sizes
 
 
+def free_bytes(path: str) -> int:
+    """Free bytes on the filesystem that holds the private file store."""
+    if CONTAINER:
+        out = subprocess.check_output(
+            [
+                "docker", "exec", CONTAINER, "python3", "-c",
+                "import os,sys; s=os.statvfs(sys.argv[1]); "
+                "print(s.f_bavail * s.f_frsize)",
+                path,
+            ],
+            timeout=30,
+        ).decode().strip()
+        return int(out)
+    stat = os.statvfs(path)
+    return stat.f_bavail * stat.f_frsize
+
+
 def wait_drain(
     label: str, timeout: float, require_files: bool = True, expect_kv: int = 0
 ) -> dict:
@@ -415,14 +473,21 @@ def disk_arm(args, fixture: str) -> tuple[dict, list[str]]:
         ).hexdigest(),
         # The restore endpoint is a recurrent checkpoint, not just the
         # page-aligned span: it must be a page multiple at or below the span
-        # whose capture depth is that same key.
+        # whose capture depth is that same key. The trial terminal split caps
+        # the final extend at page_align(len - 1), so a page-multiple prompt
+        # leaves its last page as a suffix and an unaligned prompt leaves the
+        # tokens past its page floor (262,081 -> 262,080), like the 1,985-ID
+        # fixture. Either way the checkpoint is captured at the insertion key.
         "endpoint": {
             "span_end": spec["span_end"],
             "chunk_grid": spec["chunk_grid"],
             "endpoint_page": spec["endpoint_page"],
             "restorable": expected_cached,
             "reachable": expected_cached
-            == (spec["span_end"] // spec["endpoint_page"]) * spec["endpoint_page"],
+            == ((spec["length"] - 1) // spec["endpoint_page"])
+            * spec["endpoint_page"],
+            "capture": "terminal_split",
+            "suffix_tokens": spec["length"] - expected_cached,
         },
     }
     if not result["endpoint"]["reachable"]:
@@ -487,6 +552,27 @@ def disk_arm(args, fixture: str) -> tuple[dict, list[str]]:
     if initial["total"]:
         return result, [f"file store is not empty at start: {initial}"]
 
+    # Full-size namespaces are about 11.6 GB. Check the private store's
+    # filesystem before the first write, and bound the finished record by the
+    # same planning envelope, so a run cannot quietly overrun scratch.
+    store_path = (STORAGE_DIR or "/storage") if CONTAINER else STORAGE_DIR
+    envelope = spec.get("store_envelope_bytes")
+    min_free = spec.get("min_free_bytes")
+    if min_free:
+        free = free_bytes(store_path)
+        result["scratch"] = {
+            "store": store_path,
+            "free_bytes_before": free,
+            "min_free_bytes": min_free,
+            "envelope_bytes": envelope,
+        }
+        print(json.dumps({"scratch": result["scratch"]}), flush=True)
+        if free < min_free:
+            return result, [
+                f"private store {store_path} has {free} B free < "
+                f"{min_free} B required for fixture {fixture}"
+            ]
+
     cold, cold_problems = request(
         "disk-a", 0, "disk_cold_a", args.salt_prefix, prompt_ids, spec["reference"]
     )
@@ -513,6 +599,16 @@ def disk_arm(args, fixture: str) -> tuple[dict, list[str]]:
         )
     if sizes["mamba"] <= 0 or sizes["indexer"] <= 0:
         problems.append(f"compound record has no bytes: {sizes}")
+    if envelope and sizes["total"] > envelope:
+        problems.append(
+            f"store record {sizes['total']} B exceeds the "
+            f"{envelope} B full-size envelope"
+        )
+    if result.get("scratch"):
+        result["scratch"]["store_bytes"] = sizes["total"]
+        result["scratch"]["envelope_respected"] = (
+            envelope is None or sizes["total"] <= envelope
+        )
     met = backup["metrics"]
     if met.get("sglang:hicache_staging_limit_bytes") != STAGING_BUDGET_BYTES:
         problems.append(
@@ -640,15 +736,15 @@ def disk_arm(args, fixture: str) -> tuple[dict, list[str]]:
     windows_read = int(met.get("sglang:hicache_staging_windows_read", 0))
     result["windows_write"] = windows_write
     result["windows_read"] = windows_read
-    # The 96k write intent and the restored span must not fit one arena-sized
-    # transfer: both directions have to stream through several windows.
-    if fixture == "96k" and windows_write < 2:
+    # The 96k and full write intents and restored spans must not fit one
+    # arena-sized transfer: both directions have to stream through windows.
+    if fixture in ("96k", "full") and windows_write < 2:
         problems.append(
-            f"96k backup used {windows_write} write windows; expected >1"
+            f"{fixture} backup used {windows_write} write windows; expected >1"
         )
-    if fixture == "96k" and windows_read < 2:
+    if fixture in ("96k", "full") and windows_read < 2:
         problems.append(
-            f"96k restore used {windows_read} read windows; expected >1"
+            f"{fixture} restore used {windows_read} read windows; expected >1"
         )
     final = classify(storage_files())
     if final["total"] != counts["total"]:
@@ -687,7 +783,10 @@ def main() -> int:
         "--fixture",
         choices=sorted(FIXTURES),
         default="short",
-        help="fixed prompt: the 1,985-ID M1 fixture or the 96,000-ID M2 fixture",
+        help=(
+            "fixed prompt: the 1,985-ID M1 fixture, the 96,000-ID M2 fixture, "
+            "the 8,192-ID split check, or the 262,081-ID full-context case"
+        ),
     )
     parser.add_argument(
         "--disk",
@@ -753,6 +852,11 @@ def main() -> int:
         server.get("speculative_num_draft_tokens"),
     ] != [3, 1, 4]:
         problems.append("NEXTN 3/1/4 not resolved")
+    if len(prompt_ids) + 24 > (server.get("context_length") or 0):
+        problems.append(
+            f"prompt {len(prompt_ids)} + 24 outputs exceeds context "
+            f"{server.get('context_length')}"
+        )
 
     if args.disk:
         if config.get("enable_metrics") is not True:

@@ -1925,7 +1925,7 @@ def test_admission_charge() -> None:
 
 
 def test_recurrent_terminal_split() -> None:
-    print("terminal prefill split at the last strictly interior page:")
+    print("terminal prefill split at the deepest restorable page:")
     tree = ast.parse((ROOT / "srt/managers/schedule_policy.py").read_text())
     cls = next(n for n in tree.body if getattr(n, "name", None) == "PrefillAdder")
     cls.body = [
@@ -1982,6 +1982,24 @@ def test_recurrent_terminal_split() -> None:
     check(
         "a non-aligned prompt already ends below the boundary",
         adder._recurrent_terminal_split(req, 96_000, 32) == 32,
+    )
+    check(
+        "a non-aligned prompt whose last chunk crosses the boundary stops there",
+        adder._recurrent_terminal_split(req, 95_232, 800) == 768,
+    )
+    # The M3 fixture: 262,081 IDs. The deepest restorable key is
+    # page_align(262,081 - 1) = 262,080, one token below the prompt end, so
+    # the terminal chunk must stop at that page floor and leave the last
+    # token as its own suffix. A capture at the unaligned extend end (262,081)
+    # would be keyed at 262,080 by the insert and is not the same state.
+    prompt(262_081)
+    check(
+        "an unaligned 262,081 prompt stops at the 262,080 page floor",
+        adder._recurrent_terminal_split(req, 261_888, 193) == 192,
+    )
+    check(
+        "its last token runs as its own one-token suffix",
+        adder._recurrent_terminal_split(req, 262_080, 1) == 1,
     )
     prompt(96_000)
     check(

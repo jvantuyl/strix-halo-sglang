@@ -184,7 +184,7 @@ TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk
 ```
 
 Its trial replay now runs both focused files, `tests/check_hicache_disk.py`
-(152 checks, patch 66) and `tests/check_hicache_stream.py` (236 checks, this
+(155 checks, patch 66) and `tests/check_hicache_stream.py` (236 checks, this
 patch). The stream test drives a real `HiCacheFile` store in a temporary
 directory and loads the patched modules by path, so it needs no GPU and no
 SGLang runtime. It covers: a three-window write (one D2H/storage write/free

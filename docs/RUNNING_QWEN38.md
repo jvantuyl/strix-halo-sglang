@@ -144,7 +144,7 @@ part of the rollback.
 | [63](../patches/63-batch-heading-underline.md) | Underline the leading mixed, decode and prefill batch headings | Live. Existing field colors and structured events stay unchanged. `SGLANG_QWEN4_STATUS_COLOR=0` keeps headings plain. |
 | [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
 | [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
-| [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp, terminal split at the last interior page, recurrent checkpoint published only at its capture depth) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (152 checks). |
+| [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp, terminal split at the restorable page, recurrent checkpoint published only at its capture depth) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (155 checks). |
 | [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (pinned backing resolved and reserved before the first pin, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation`, `page_contiguous_segments`/`batch_get_segments`/`plan_buffer_backing` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a window that cannot start because every staging slot is busy defers instead of failing the group (queue head, source pin and beliefs kept, retried next tick), a window deferred *at its predecessor's storage ack* is resumed by the same flush gate (it used to strand the group, truncating the node's stored span and pinning `is_idle` false), only one window per group is in flight, and a second intent for a node whose chain already runs is dropped rather than writing the span twice; a multi-window restore fetches, loads and frees one page-aligned window at a time, kicks the cache controller's load queue after each window, and publishes/credits only at the final copy. Rounded backing for every pool is resolved from the device pools and reserved before the first host pool pins, so an over-budget stack is refused with nothing allocated; registration then verifies the actual pinned bytes. File pages are read/written through the hosts' contiguous page runs or one bounded pageable scratch page, so no pinned dummy pages remain outside the ledger, and a segmented page write completes every short positive `write` count before its rename (zero progress, an invalid count or an I/O error fails that page, removing only its temp file and reservation). A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero; an abort while a window's H2D is still copied settles the request but holds the copy-owned host source, device destination and lease until the late fill ack, which drains them exactly once and never launches, stages, publishes or credits the aborted restore. Readback: `sglang:hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (236 checks). |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
@@ -337,9 +337,11 @@ drain; lowest `MemAvailable` 15.81 GiB, VRAM peak 91.60 GiB. Evidence:
 `disk96.client.log`, `server_info.json`, `runtime/server.log`, `memory.log`).
 
 The restore lands on the page-aligned span, 95,936 tokens: patch 66's
-terminal split caps this aligned prompt at the last strictly interior page
-boundary, so the final 64 tokens run as their own suffix and the extend ends
-at 95,936, where a recurrent checkpoint is donated at its own capture depth.
+terminal split caps a chunked prompt at `page_align(len - 1)`, so the final
+64 tokens run as their own suffix and the extend ends at 95,936, where a
+recurrent checkpoint is donated at its own capture depth. The same rule
+leaves the last token of an unaligned total as its own suffix (262,081 →
+262,080, M3 below).
 The pre-fix code restored only 95,232 tokens, the deepest 1,984-grid
 checkpoint, and that pre-split result is superseded by this one. The cold 24
 IDs here differ from the pre-split cold run because the terminal suffix
@@ -364,11 +366,63 @@ stops at the last checkpoint whose depth matches its key.
 Store sizing for M3: the measured 96k namespace is 50 recurrent states of
 59,019,280 B each (one per extend end: 48 on the 1,984-token grid plus 95,936
 and 96,000), 2.95 GB, plus 1.28 GB of KV pages and 80 MB of QSA indexer —
-4.31 GB in 3,050 files. Treat those as measured per-96k points: a 262k
-namespace has about 2.73x the KV/indexer pages and, at the same extend
-cadence, roughly 2.7x the recurrent states, so budget about 12 GB of store and
-write it one window at a time. The write side streamed one window at a time
-(96 windows for this prefix); the restore used 63.
+4.31 GB in 3,050 files. The measured 262,081-token namespace (below) is
+4,095 KV pages plus 4,095 indexer pages and 54 retained recurrent states,
+**6,893,900,640 B (6.42 GiB) in 8,244 files**; not every extend end keeps a
+recurrent record once the 60-slot Mamba pool recycles them. The trial's
+`--fixture full --disk` entry point checks the private store's free space
+(18 GiB minimum) before the first request and bounds the finished record by
+a 16 GiB envelope; it never deletes anything. The write side streamed one
+window at a time (96 windows for the 96k prefix); the restore used 63.
+
+### M3 full-context disk reuse (262,081 IDs, full device pool)
+
+The full-size case runs the unchanged fixture
+`random.Random(262081).choices(range(256, 12000), k=262081)` with context
+262,144 and the effective 524,288-token device KV pool (the same private
+serving shape as M2: `--hicache-size 0 --hicache-ratio 0.003`,
+`SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912`, `fsched`, real NEXTN 3/1/4,
+`buffer_only` + file). From inside the container:
+
+```sh
+docker exec -i -e HICACHE_STORAGE_DIR=/storage -e HICACHE_SERVER_LOG=/work/server.log \
+    <trial-container> python3 -B /work/live_hicache_short_parity.py \
+    --fixture full --disk --out /work/disk-full.json --drain-timeout 1200
+```
+
+The prompt is one token past its 4,095-page span (`page_align(262,081 - 1) =
+262,080`). Patch 66's terminal split caps the final extend at that page floor
+and runs the last token as its own suffix; the cold log shows the final
+chunks as `#new-token: 1984`, then `192`, then `1` (`#pending-token 193` → 1),
+and the checkpoint is captured at 262,080, its own insertion depth. That also
+gives the cold producer the same one-token final prefill shape the restore
+processes. The pre-split geometry is not usable: an earlier run on the same
+fixture and pool stored the record and reported `storage: 262080`, but the
+final 193-token extend captured at 262,081 while its insert/restore key was
+262,080, and the restored arm diverged from the cold producer at index 1
+(`[220, 15, 198, …]` versus `[220, 248046, 198, …]`). See
+[the capture-boundary note](../bench/2026-11-29-hicache-full-capture-boundary.md).
+
+Measured 2026-11-29, one private serial run with a fresh empty store and the
+image carrying the generalized split:
+
+| check | result |
+|---|---|
+| `/server_info` | context 262,144, `max_total_tokens` 524,288, `fsched`, EAGLE 3/1/4, `buffer_only`/file/`write_through`, metrics on |
+| startup staging | `limit=536870912 pinned=81649680 (peak 81649680) scratch=0` before any request |
+| cold arm | 262,081 prompt + 24 outputs (262,105 ≤ context), 470.9 s, 24 IDs, SHA-256 `bd1b65c1c73c8cdc2a62d3eb6e22cad08c5abb2e2c57da543f48e729433b5fec`, 11 verifies (12/33) |
+| store | 4,095 KV (3,488,808,960 B) + 54 recurrent (3,187,041,120 B) + 4,095 indexer (218,050,560 B) = 6,893,900,640 B in 8,244 files; `backuped_tokens_total 262080`; envelope 16 GiB respected |
+| private eviction | `/flush_cache` 0.7 s, all 8,244 files intact |
+| storage-only restore | 7.2 s, `storage: 262080`, host: 0, device: 0, the identical 24 IDs and hash, 11 verifies (12/33); fill `filled=262080 occupied=0 locked=0`, restore prefill `#new-token: 1, #cached-token: 262080` |
+| streaming | 264 write / 171 read windows, pinned peak 81,649,680 B, lease high-water 71,798,800 B (both ≤ 536,870,912 B), scratch 0, refusals 0 |
+| post-drain | `hicache_host_used_tokens` 0, staging leases 0; `storage_prefetch_hit_tokens_total 262080`, unfulfilled 0; store bytes unchanged by the restore |
+| host headroom | lowest `MemAvailable` 13.32 GiB (3.32 GiB above the 10 GiB reserve), VRAM peak 91.68 GiB of 96 GiB |
+
+Evidence: `~/scratch/hicache-full-m3.Ui1MpM/` (`runtime/disk-full-m3.json`,
+`disk-full.client.log`, `server_info.json`, `runtime/server.log`,
+`memory.log`, `build.log`); the server was torn down after the run and no host
+port was published. The pre-split failing observation is preserved under
+`~/scratch/hicache-full.kuWHOd/runtime/disk-full.json`.
 
 The bounded first GPU check of the same code is the 8,192-token fixture
 (`--fixture 8k`, an exact page multiple, so the terminal split has real work).

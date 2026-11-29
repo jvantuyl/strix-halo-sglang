@@ -1074,15 +1074,19 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
         ),
     )
 
-    # ---- schedule_policy.py: cap a terminal prefill at the interior page ----
+    # ---- schedule_policy.py: cap a terminal prefill at the restorable page ----
     # The trial tree's recurrent checkpoint lives at the prefill extend end,
-    # while the largest span a restore can match is page_align(len - 1). A
-    # page-aligned prompt that finishes prefill on that boundary therefore has
-    # no checkpoint at the page a restore asks for. Cap the already-chunked or
-    # restored terminal prefill one page early and run that suffix as its own
-    # forward: the donation then lands exactly on the matchable insertion key.
-    # The first chunk of a fresh prompt (empty prefix) keeps the native shape,
-    # as does a non-aligned prompt, which already ends below the boundary.
+    # while the largest span a restore can match is page_align(len - 1): one
+    # page below a page-multiple prompt, and the page floor for any other
+    # total. A terminal extend that crosses that boundary would capture its
+    # state at a deeper position than the insert key (or, for a page multiple,
+    # at the prompt end with the key a page shorter). Cap the already-chunked
+    # or restored terminal prefill on the boundary and run the remainder as
+    # its own suffix: the donation then lands exactly on the matchable
+    # insertion key and the cold producer's last prefill has the same shape
+    # the restore processes. The first chunk of a fresh prompt (empty prefix)
+    # keeps the native shape, as does a prefix that already reaches the
+    # boundary.
     patch_file(
         policy,
         (
@@ -1090,13 +1094,18 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
             "    def _recurrent_terminal_split(\n"
             "        self, req: Req, prefix_len: int, new_len: int\n"
             "    ) -> int:\n"
-            '        """Reserve the last strictly interior tree page of a terminal prefill.\n'
+            '        """Reserve the deepest tree page a restore can ask for.\n'
             "\n"
             "        Only the trial recurrent stack opts in ``trial_recurrent_terminal_\n"
-            "        split``. A prompt that ends on a page multiple would otherwise\n"
-            "        capture its checkpoint at the extend end while the insert/restore\n"
-            "        key is one page shorter. A non-terminal chunk, a non-aligned prompt\n"
-            "        and a prefix that already reaches the boundary are unchanged.\n"
+            "        split``. A chunked prompt would otherwise capture its checkpoint\n"
+            "        at the extend end while the insert/restore key is\n"
+            "        ``page_align(len - 1)``: one page shorter for a page-multiple\n"
+            "        prompt, and the unaligned end's page floor for every other\n"
+            "        total. End the terminal extend on that boundary so the\n"
+            "        checkpoint is captured at the last tracked position and the\n"
+            "        remainder runs as its own suffix, matching the shape a restore\n"
+            "        processes. A non-terminal chunk and a prefix that already\n"
+            "        reaches the boundary are unchanged.\n"
             '        """\n'
             "        cache = self.tree_cache\n"
             "        if not getattr(cache, \"trial_recurrent_terminal_split\", False):\n"
@@ -1106,9 +1115,8 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
             "        total = len(req.full_untruncated_fill_ids)\n"
             "        if prefix_len + new_len != total:\n"
             "            return new_len\n"
-            "        if total % self.page_size:\n"
-            "            return new_len\n"
-            "        interior = (total - self.page_size) - prefix_len\n"
+            "        boundary = ((total - 1) // self.page_size) * self.page_size\n"
+            "        interior = boundary - prefix_len\n"
             "        if interior <= 0:\n"
             "            return new_len\n"
             "        return min(new_len, interior)\n"
