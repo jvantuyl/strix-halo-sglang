@@ -30,7 +30,11 @@ permanently dropped (backup) or can never stage (restore).  This patch:
   H2D the window, free its staging at the fill ack, repeat, then publish with
   one insert and credit only at the final copy ack;
 * frees every window, lease and request slot on a missing component, partial
-  I/O or cancellation, publishing and crediting nothing;
+  I/O or cancellation, publishing and crediting nothing; an abort while a
+  window's H2D is still in flight settles request admission but retains the
+  copy-owned host source, device destination/sidecars and lease until the
+  late fill ack drains them exactly once (cleanup only: it never launches,
+  stages, publishes or credits the aborted restore);
 * exposes the budget through the trial scheduler stats/Prometheus gauges.
 
 Usage: python3 patch_hicache_stream.py [sglang-root]
@@ -1308,6 +1312,19 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
         # single-span handler.
         return bool(getattr(operation, "streamed_window", False))
 
+    def _stream_load_inflight(self, state: _StreamedRestore) -> bool:
+        """True while this window's H2D still owns its buffers.
+
+        ``load_ack`` is registered before the asynchronous copy and cleared
+        when its fill ack pops the state, so an abort during ``phase="load"``
+        must keep the host source, device destination/sidecars and staging
+        leases until that ack fires.
+        """
+        return (
+            state.load_ack != 0
+            and self._stream_load_acks.get(state.load_ack) is state
+        )
+
     def release_stream_window_prefix(self, operation) -> None:
         """Free an aborted window's fetched prefix; the ACK owns the tail."""
         if getattr(operation, "stream_host_prefix_released", False):
@@ -1725,6 +1742,24 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
         state = self._stream_load_acks.pop(ack_id, None)
         if state is None:
             return None
+        state.load_ack = 0
+        if state.phase == "failed":
+            # Cleanup-only late ACK.  The abort already settled request
+            # admission and deliberately retained the copy-owned host source,
+            # device destination/sidecars and staging leases until this fill
+            # ack fired.  Drain them exactly once here; never launch another
+            # window, stage, publish or credit the aborted restore.
+            restored_windows = len(state.windows)
+            self._free_stream_state(state)
+            logger.info(
+                "HiCache streamed restore late fill ack drained req=%s "
+                "window=%d/%d restored_windows=%d",
+                state.request.rid,
+                state.next_range + 1,
+                len(state.ranges),
+                restored_windows,
+            )
+            return True
         cache = self._cache
         cc = cache.cache_controller
         if state.host_indices is not None:
@@ -1806,8 +1841,14 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
             return
         cache = self._cache
         request = state.request
+        # A window H2D that is still outstanding owns its host source, device
+        # destination/sidecars and staging lease; a late fill ack drains them
+        # (cleanup only, never progress).  Without a copy, release now.
+        fill_inflight = self._stream_load_inflight(state)
+        restored_windows = len(state.windows)
         self.streamed_restores.pop(request, None)
-        self._free_stream_state(state)
+        if not fill_inflight:
+            self._free_stream_state(state)
         self.pending_hit_allocs = deque(
             op for op in self.pending_hit_allocs if op.handle != request
         )
@@ -1822,12 +1863,13 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
         state.inflight = False
         logger.warning(
             "HiCache streamed restore failed req=%s reason=%s window=%d/%d "
-            "restored_windows=%d",
+            "restored_windows=%d fill_inflight=%s",
             request.rid,
             reason,
             state.next_range,
             len(state.ranges),
-            len(state.windows),
+            restored_windows,
+            fill_inflight,
         )
 
     def _free_stream_state(self, state: _StreamedRestore) -> None:
@@ -1933,7 +1975,13 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
         )
 
     def abort_streamed_restore(self, request: CacheRequestHandle) -> bool:
-        """Free a streamed restore on abort; publishes and credits nothing."""
+        """Abort a streamed restore; publishes and credits nothing.
+
+        Request admission settles here.  If a window's H2D is still in flight
+        the copy-owned buffers and lease are retained until its fill ack
+        drains them (cleanup only); the storage-fetch-in-flight path keeps its
+        own ack/tail split.
+        """
         state = self.streamed_restores.get(request)
         if state is None:
             return False

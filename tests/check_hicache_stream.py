@@ -43,6 +43,11 @@ Covered here (VAL-STREAM-003 / VAL-STREAM-004):
   * abort: a window read in flight when the request is revoked frees its
     device windows and leases, publishes nothing, and the late ack drains the
     window exactly once;
+  * H2D abort: a window whose fill copy is still outstanding when the request
+    is revoked keeps its host source, device destination/sidecars and leases
+    until the late fill ack, which drains them exactly once and never
+    launches, stages, publishes or credits the aborted restore (nonfinal and
+    final windows);
   * readback: the trial scheduler stats carry the budget snapshot into the
     Prometheus gauges and stay zero without a buffer-mode pipeline.
 """
@@ -291,6 +296,28 @@ def drive_restore(env, req, operation, info):
     else:
         raise AssertionError("streamed restore did not settle")
     return submitted
+
+
+def drive_to_h2d(env, req, operation, info, drained):
+    """Settle `drained` window copies, leaving the next fill ack outstanding."""
+    pipeline = env.pipeline
+    handle = req.cache_request_handle
+    env.cache.ongoing_prefetch[handle] = info
+    pipeline._prefetch_prefix_ctx[handle] = ([], None, None)
+    pipeline.try_lock_anchor(handle, NUM_TOKENS)
+    submitted = pipeline.start_streamed_restore(handle, info, operation, NUM_TOKENS)
+    assert submitted is True
+    completed = 0
+    for _ in range(64):
+        state = pipeline.streamed_restores[handle]
+        if state.phase == "load":
+            if completed == drained:
+                return state
+            assert pipeline.try_finish_load_back(state.load_ack) is True
+            completed += 1
+            continue
+        pipeline.check_streamed_restore(handle)
+    raise AssertionError("streamed restore never reached the requested H2D")
 
 
 def finish_stream(env, req):
@@ -1284,6 +1311,363 @@ def test_aborted_window() -> None:
     )
 
 
+def _abort_h2d_env(drained, kv_pages=1):
+    """Reach the `drained`-th window's H2D and abort before its fill ack."""
+    env, io = _stream_env(kv_pages=kv_pages)
+    pipeline = env.pipeline
+    budget = pipeline.staging_budget
+    req = _restore_req()
+    handle = req.cache_request_handle
+    operation, _ = _restore_operation(handle, _mamba_transfer())
+    info = _restore_info(handle, operation, operation.pool_transfers[0])
+    dev_kv_base = len(env.devices[PoolName.KV].free)
+    mamba_base = env.pools[PoolName.MAMBA].host_pool.available_size()
+    state = drive_to_h2d(env, req, operation, info, drained)
+    aux_host = sum(
+        int(t.host_indices.numel())
+        for t in state.aux_staging
+        if t.indices_from_pool is None and t.host_indices is not None
+    )
+    ack = state.load_ack
+    windows_before = budget.windows_read
+    loads_before = len(env.controller.load_ops)
+    fetches_before = len(io.ops)
+    return (
+        env,
+        io,
+        req,
+        handle,
+        state,
+        ack,
+        windows_before,
+        loads_before,
+        fetches_before,
+        dev_kv_base,
+        mamba_base,
+        aux_host,
+    )
+
+
+def _check_h2d_abort_retained(
+    env,
+    handle,
+    state,
+    ack,
+    windows_before,
+    loads_before,
+    fetches_before,
+    dev_kv_base,
+    mamba_base,
+    aux_host,
+):
+    """A fill copy still owns host source, device destination and lease."""
+    pipeline = env.pipeline
+    budget = pipeline.staging_budget
+    kv_host = env.pools[PoolName.KV].host_pool
+    dev_kv = env.devices[PoolName.KV]
+    retained_host = state.window_tokens
+    retained_device = sum(len(window) for window in state.windows)
+    check(
+        "abort settles the failed request admission",
+        env.cache.finished_prefetches == [("r1", 0, "aborted")]
+        and env.cache.prefetch_loaded_tokens_by_reqid.get(handle) == 0
+        and env.cache.prefetch_loaded_storage_start_by_reqid.get(handle) is None
+        and handle not in env.cache.ongoing_prefetch
+        and handle not in pipeline.streamed_restores
+        and pipeline.anchor_locked_tokens_ == 0,
+        f"finished={env.cache.finished_prefetches}"
+        f" loaded={env.cache.prefetch_loaded_tokens_by_reqid}",
+    )
+    check(
+        "the outstanding fill ack is retained for the aborted state",
+        ack in pipeline._stream_load_acks
+        and pipeline._stream_load_acks[ack] is state
+        and state.phase == "failed"
+        and not pipeline.streamed_restores
+        and not pipeline.is_idle(),
+        f"acks={list(pipeline._stream_load_acks)} phase={state.phase}",
+    )
+    check(
+        "the H2D host source is not reusable before its ack",
+        kv_host.available_size() == kv_host.size - retained_host
+        and budget.leased_bytes >= budget.kv_page_bytes,
+        f"host={kv_host.available_size()}/{kv_host.size}"
+        f" lease={budget.leased_bytes}",
+    )
+    mamba_host = env.pools[PoolName.MAMBA].host_pool
+    check(
+        "the H2D destination and sidecars are not reusable before its ack",
+        len(dev_kv.free) == dev_kv_base - retained_device
+        and mamba_host.available_size() == mamba_base - aux_host
+        and not state.aux_device,
+        f"kv_free={len(dev_kv.free)}/{dev_kv_base}"
+        f" mamba={mamba_host.available_size()}/{mamba_base}"
+        f" windows={len(state.windows)}",
+    )
+    check(
+        "abort launches no further window and publishes nothing",
+        len(env.controller.load_ops) == loads_before
+        and not pipeline.staged_prefetches
+        and not env.cache.inserted
+        and budget.windows_read == windows_before,
+        f"loads={len(env.controller.load_ops)}/{loads_before}",
+    )
+
+
+def _check_h2d_abort_drained(
+    env,
+    io,
+    handle,
+    state,
+    ack,
+    windows_before,
+    loads_before,
+    fetches_before,
+    dev_kv_base,
+    mamba_base,
+):
+    """The late fill ack is cleanup-only: exactly once, no progress."""
+    pipeline = env.pipeline
+    budget = pipeline.staging_budget
+    kv_host = env.pools[PoolName.KV].host_pool
+    mamba_host = env.pools[PoolName.MAMBA].host_pool
+    dev_kv = env.devices[PoolName.KV]
+    check(
+        "the late fill ack drains the aborted window",
+        pipeline.try_finish_load_back(ack) is True,
+        f"acks={list(pipeline._stream_load_acks)}",
+    )
+    check(
+        "every host source, destination and lease of the copy is released",
+        kv_host.available_size() == kv_host.size
+        and mamba_host.available_size() == mamba_base
+        and len(dev_kv.free) == dev_kv_base
+        and budget.leased_bytes == 0
+        and env.controller.prefetch_tokens_occupied == 0,
+        f"host={kv_host.available_size()}/{kv_host.size}"
+        f" kv_free={len(dev_kv.free)} lease={budget.leased_bytes}"
+        f" occupied={env.controller.prefetch_tokens_occupied}",
+    )
+    check(
+        "the late fill ack never launches, stages, publishes or credits",
+        len(env.controller.load_ops) == loads_before
+        and len(io.ops) == fetches_before
+        and not pipeline.streamed_restores
+        and not pipeline.staged_prefetches
+        and not pipeline._stream_load_acks
+        and not env.cache.inserted
+        and env.cache.finished_prefetches == [("r1", 0, "aborted")]
+        and env.cache.prefetch_loaded_tokens_by_reqid.get(handle) == 0
+        and env.cache.prefetch_loaded_storage_start_by_reqid.get(handle) is None
+        and budget.windows_read == windows_before,
+        f"loads={len(env.controller.load_ops)}/{loads_before}"
+        f" fetches={len(io.ops)}/{fetches_before}"
+        f" windows={budget.windows_read}/{windows_before}"
+        f" staged={list(pipeline.staged_prefetches)}",
+    )
+    sizes = (
+        kv_host.available_size(),
+        mamba_host.available_size(),
+        len(dev_kv.free),
+        budget.leased_bytes,
+    )
+    check(
+        "a repeated late ack is a no-op",
+        pipeline.try_finish_load_back(ack) is False
+        and (
+            kv_host.available_size(),
+            mamba_host.available_size(),
+            len(dev_kv.free),
+            budget.leased_bytes,
+        )
+        == sizes
+        and pipeline.is_idle(),
+        str(sizes),
+    )
+
+
+def test_aborted_h2d_nonfinal() -> None:
+    print("streamed restore aborted with a nonfinal window's H2D in flight:")
+    (
+        env,
+        io,
+        req,
+        handle,
+        state,
+        ack,
+        windows_before,
+        loads_before,
+        fetches_before,
+        dev_kv_base,
+        mamba_base,
+        aux_host,
+    ) = _abort_h2d_env(drained=0)
+    pipeline = env.pipeline
+    budget = pipeline.staging_budget
+    check(
+        "the first window's fill copy is outstanding",
+        state.next_range == 0 and state.load_ack == ack and len(state.windows) == 1,
+        f"next={state.next_range} windows={len(state.windows)}",
+    )
+    check(
+        "only the in-flight window was fetched",
+        len(io.ops) == 1 and len(env.controller.load_ops) == 1,
+        f"fetch={len(io.ops)} load={len(env.controller.load_ops)}",
+    )
+    check(
+        "abort drops the state machine",
+        pipeline.abort_streamed_restore(handle) is True,
+    )
+    _check_h2d_abort_retained(
+        env,
+        handle,
+        state,
+        ack,
+        windows_before,
+        loads_before,
+        fetches_before,
+        dev_kv_base,
+        mamba_base,
+        aux_host,
+    )
+    _check_h2d_abort_drained(
+        env,
+        io,
+        handle,
+        state,
+        ack,
+        windows_before,
+        loads_before,
+        fetches_before,
+        dev_kv_base,
+        mamba_base,
+    )
+
+    # The drained slots restore the same span on the next request.
+    req2 = _restore_req()
+    handle2 = req2.cache_request_handle
+    operation2, _ = _restore_operation(handle2, _mamba_transfer())
+    info2 = _restore_info(handle2, operation2, operation2.pool_transfers[0])
+    drive_restore(env, req2, operation2, info2)
+    planned, plan, loaded = finish_stream(env, req2)
+    check(
+        "the aborted nonfinal window's slots restore on retry",
+        planned and plan is not None and loaded is not None
+        and len(loaded[0]) == NUM_TOKENS,
+    )
+    check(
+        "the retry credits the full span",
+        env.cache.finished_prefetches[-1] == ("r1", NUM_TOKENS, None),
+        str(env.cache.finished_prefetches[-1]),
+    )
+    check(
+        "the aborted H2D never enters the read window count",
+        budget.windows_read == windows_before + NUM_PAGES,
+        f"windows={budget.windows_read}",
+    )
+
+
+def test_aborted_h2d_final() -> None:
+    print("streamed restore aborted with the final window's H2D in flight:")
+    (
+        env,
+        io,
+        req,
+        handle,
+        state,
+        ack,
+        windows_before,
+        loads_before,
+        fetches_before,
+        dev_kv_base,
+        mamba_base,
+        aux_host,
+    ) = _abort_h2d_env(drained=NUM_PAGES - 1)
+    pipeline = env.pipeline
+    budget = pipeline.staging_budget
+    check(
+        "the final window's fill copy is outstanding",
+        state.next_range == NUM_PAGES - 1
+        and state.load_ack == ack
+        and len(state.windows) == NUM_PAGES
+        and bool(state.aux_staging),
+        f"next={state.next_range} windows={len(state.windows)}"
+        f" aux={len(state.aux_staging)}",
+    )
+    check(
+        "the final auxiliary state is staged but not copied",
+        len(env.controller.load_ops) == NUM_PAGES
+        and all(
+            t.host_indices is not None and t.device_indices is None
+            for t in state.aux_staging
+            if t.indices_from_pool is None
+        ),
+        str([(t.name, getattr(t, "device_indices", None)) for t in state.aux_staging]),
+    )
+    check(
+        "abort drops the state machine",
+        pipeline.abort_streamed_restore(handle) is True,
+    )
+    _check_h2d_abort_retained(
+        env,
+        handle,
+        state,
+        ack,
+        windows_before,
+        loads_before,
+        fetches_before,
+        dev_kv_base,
+        mamba_base,
+        aux_host,
+    )
+    check(
+        "abort stages no full-span hit after the aborted final window",
+        not pipeline.staged_prefetches
+        and env.cache.prefetch_loaded_tokens_by_reqid.get(handle) == 0,
+        f"staged={list(pipeline.staged_prefetches)}"
+        f" loaded={env.cache.prefetch_loaded_tokens_by_reqid}",
+    )
+    _check_h2d_abort_drained(
+        env,
+        io,
+        handle,
+        state,
+        ack,
+        windows_before,
+        loads_before,
+        fetches_before,
+        dev_kv_base,
+        mamba_base,
+    )
+
+    # The drained slots restore the same span on the next request.
+    req2 = _restore_req()
+    handle2 = req2.cache_request_handle
+    operation2, _ = _restore_operation(handle2, _mamba_transfer())
+    info2 = _restore_info(handle2, operation2, operation2.pool_transfers[0])
+    drive_restore(env, req2, operation2, info2)
+    planned, plan, loaded = finish_stream(env, req2)
+    inserted = env.cache.inserted[-1]
+    check(
+        "the aborted final window's slots restore on retry",
+        planned
+        and plan is not None
+        and loaded is not None
+        and len(loaded[0]) == NUM_TOKENS
+        and inserted.mamba_value is not None,
+    )
+    check(
+        "the retry credits the full span",
+        env.cache.finished_prefetches[-1] == ("r1", NUM_TOKENS, None),
+        str(env.cache.finished_prefetches[-1]),
+    )
+    check(
+        "the aborted H2D never enters the read window count",
+        budget.windows_read == windows_before + NUM_PAGES,
+        f"windows={budget.windows_read}",
+    )
+
+
 def test_stats_readback() -> None:
     print("trial staging readback:")
     reporter = base.ROOT / "srt/managers/scheduler_components/metrics_reporter.py"
@@ -2216,6 +2600,8 @@ def main() -> int:
         test_missing_recurrent()
         test_failed_transfer()
         test_aborted_window()
+        test_aborted_h2d_nonfinal()
+        test_aborted_h2d_final()
         _plan_math()
         test_preflight_budget()
         test_segment_contract()

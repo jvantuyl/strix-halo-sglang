@@ -84,7 +84,14 @@ windowed path for spans that do not:
    drain's untransferred-tail guard frees the remainder, so a partial window
    drains exactly once. A window whose ack arrives after the state was parked
    or aborted releases its fetched prefix from the drain instead of reaching
-   the generic single-span handler.
+   the generic single-span handler. The storage-fetch phase and the H2D phase
+   are distinct: an abort while `phase="load"` settles request admission but
+   retains the copy-owned host source, accumulated device destinations (plus
+   any independently allocated sidecar slots) and staging leases until the
+   fill ack (`_stream_load_inflight`). That late ack is cleanup-only: it
+   frees each retained allocation exactly once and never launches another
+   window, parks a staged full-span hit, publishes or credits the aborted
+   restore. A repeated late ack is a no-op.
 5. **Ownership boundary unchanged.** The Mamba finish-time floor and the
    trial-only adopted-prefix clamp from patch 66 (`_protect_finished_cache_len`,
    commit `f2556fa`) are untouched: windows change *when* a span is staged,
@@ -151,6 +158,18 @@ windowed path for spans that do not:
    window, aux pages, matched tokens, query hit), one line per submitted and
    copied window, a throttled deferral count, and a throttled state dump with
    the phase, inflight window, staging occupancy and prefetch-ack depth.
+8. **H2D abort ownership (M2 scrutiny).** Aborting a restore while a window's
+   H2D was outstanding used to free its host source, device window and lease
+   before the copy event, so the buffers could be reused under the copier; the
+   late fill ack then treated the failed state as a live window, incremented
+   the read-window count and either rebuilt `ongoing_prefetch` from the
+   already-popped request (crashing on `None`) or parked a staged full-span
+   hit and restored `prefetch_loaded_tokens_by_reqid`. `_fail_streamed_restore`
+   now detects the in-flight fill (`_stream_load_inflight`, keyed by the
+   retained ack id), settles request admission immediately, and leaves the
+   copy-owned allocations to `_try_finish_stream_load`; a failed state there is
+   drained exactly once with no progress. The storage-fetch-in-flight abort
+   path is unchanged and still releases through its own ack/tail split.
 
 The CPU gate is the existing two-profile replay:
 
@@ -159,7 +178,7 @@ TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk
 ```
 
 Its trial replay now runs both focused files, `tests/check_hicache_disk.py`
-(152 checks, patch 66) and `tests/check_hicache_stream.py` (177 checks, this
+(152 checks, patch 66) and `tests/check_hicache_stream.py` (208 checks, this
 patch). The stream test drives a real `HiCacheFile` store in a temporary
 directory and loads the patched modules by path, so it needs no GPU and no
 SGLang runtime. It covers: a three-window write (one D2H/storage write/free
@@ -201,8 +220,12 @@ window plus the tail recurrent state is stored once), a second intent for a
 node whose chain is already running (both hits' backlog shares released, the
 span written once), an abort while a window read is in flight (nothing
 published, lease and occupied span returned, the late ack draining exactly
-once, the retry reusing the same slots), the pre-pin wiring order in the
-assembler, and the stats/Prometheus readback.
+once, the retry reusing the same slots), an abort while a window's H2D is in
+flight on a nonfinal *and* on the final window (request admission settled,
+host source/device windows/lease held until the fill ack, no new window or
+staged hit, no publication or credit, exact-once drain, retry restoring the
+same span), the pre-pin wiring order in the assembler, and the
+stats/Prometheus readback.
 
 Live qualification (2026-11-29, private `hicache-trial` container, full
 524,288-token device pool, `--hicache-size 0 --hicache-ratio 0.003`,
