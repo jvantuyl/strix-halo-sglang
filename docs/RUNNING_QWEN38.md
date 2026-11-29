@@ -759,8 +759,9 @@ pool):
 | M3 full context | 262,080 | same-run cold 24 IDs, 11 verifies (12/33) |
 
 All three report `host:0, device:0`, zero host-owned prefixes and zero live
-staging leases after drain; M2/M3 pinned peak stayed at 81,649,680 B and the
-lease high-water at 71,798,800 B, both under the cap. The full-size namespace
+staging leases after drain; M2 and M3 shared the same 81,649,680 B pinned
+backing peak, while their lease high-waters were 68,390,928 B (M2) and
+71,798,800 B (M3), all under the cap. The full-size namespace
 peaked at 91.68 GiB VRAM of 96 GiB and the lowest host `MemAvailable` was
 13.32 GiB, 3.32 GiB above the unchanged 10 GiB reserve.
 
