@@ -113,9 +113,15 @@ windowed path for spans that do not:
    only as the fallback for a host pool without the new hooks. The file size
    is checked before a read touches the pool, so a truncated page fails
    (`False`, no publication) without leaving a half-written staging page.
-   This removes the `STORAGE_BATCH_SIZE` pinned dummy batch in
-   `_generic_page_get` and the per-page pinned dummy the file backend
-   allocated for target/draft KV, QSA and Mamba sidecars outside the ledger.
+   `_write_segments` writes every byte of every segment before its rename:
+   a short positive `FileIO.write` count is retried with the not-yet-written
+   tail (`_write_all_bytes`), and zero progress, an invalid count, an I/O
+   error or a final file length other than the page size fails the page
+   before `os.replace`/`_evictor.commit`; only the temp file is removed and
+   only that page's reservation is aborted. This removes the
+   `STORAGE_BATCH_SIZE` pinned dummy batch in `_generic_page_get` and the
+   per-page pinned dummy the file backend allocated for target/draft KV, QSA
+   and Mamba sidecars outside the ledger.
 7. **Corrections the live 96k run forced.** Each one showed up as a real
    failure on the private trial, not as a review note:
    (a) the restore has to build the *hybrid* prefetch operation
@@ -178,7 +184,7 @@ TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk
 ```
 
 Its trial replay now runs both focused files, `tests/check_hicache_disk.py`
-(152 checks, patch 66) and `tests/check_hicache_stream.py` (208 checks, this
+(152 checks, patch 66) and `tests/check_hicache_stream.py` (236 checks, this
 patch). The stream test drives a real `HiCacheFile` store in a temporary
 directory and loads the patched modules by path, so it needs no GPU and no
 SGLang runtime. It covers: a three-window write (one D2H/storage write/free
@@ -202,7 +208,16 @@ fallback), the dummy-free file path (segments read/written in place with no
 dummy, exact file bytes, a truncated file failing without touching the pool,
 pageable scratch fallback with its peak, generic page get through segments,
 through scratch for a legacy backend or a pool without runs, and a missing
-page acknowledging zero), an incomplete final storage batch (that window's KV
+page acknowledging zero), segmented page writes (the pre-fix one-call write
+reproduced truncating a real file; a capped writer's positive partial counts
+complete the page with only the unwritten tail passed each time; zero
+progress, an over-count and an I/O error each fail before the rename with no
+page/metadata/temp file and only that page's reservation refunded, then
+succeed on retry; a short write of a required KV page in the compound tail
+window publishes neither that window's KV nor the recurrent belief, leaves
+the earlier windows published, counts only completed windows, and a retry
+stores the whole span byte-identically to a single-span store), an incomplete
+final storage batch (that window's KV
 belief withheld, the recurrent state never published alone, earlier windows
 still published, staging/pin/lease freed, only completed windows counted), a
 deleted required sidecar (no hold, publication or credit, drained, device

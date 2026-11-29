@@ -145,7 +145,7 @@ part of the rollback.
 | [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
 | [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
 | [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp, terminal split at the last interior page, recurrent checkpoint published only at its capture depth) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (152 checks). |
-| [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (pinned backing resolved and reserved before the first pin, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation`, `page_contiguous_segments`/`batch_get_segments`/`plan_buffer_backing` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a window that cannot start because every staging slot is busy defers instead of failing the group (queue head, source pin and beliefs kept, retried next tick), a window deferred *at its predecessor's storage ack* is resumed by the same flush gate (it used to strand the group, truncating the node's stored span and pinning `is_idle` false), only one window per group is in flight, and a second intent for a node whose chain already runs is dropped rather than writing the span twice; a multi-window restore fetches, loads and frees one page-aligned window at a time, kicks the cache controller's load queue after each window, and publishes/credits only at the final copy. Rounded backing for every pool is resolved from the device pools and reserved before the first host pool pins, so an over-budget stack is refused with nothing allocated; registration then verifies the actual pinned bytes. File pages are read/written through the hosts' contiguous page runs or one bounded pageable scratch page, so no pinned dummy pages remain outside the ledger. A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero; an abort while a window's H2D is still copied settles the request but holds the copy-owned host source, device destination and lease until the late fill ack, which drains them exactly once and never launches, stages, publishes or credits the aborted restore. Readback: `sglang:hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (208 checks). |
+| [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (pinned backing resolved and reserved before the first pin, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation`, `page_contiguous_segments`/`batch_get_segments`/`plan_buffer_backing` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a window that cannot start because every staging slot is busy defers instead of failing the group (queue head, source pin and beliefs kept, retried next tick), a window deferred *at its predecessor's storage ack* is resumed by the same flush gate (it used to strand the group, truncating the node's stored span and pinning `is_idle` false), only one window per group is in flight, and a second intent for a node whose chain already runs is dropped rather than writing the span twice; a multi-window restore fetches, loads and frees one page-aligned window at a time, kicks the cache controller's load queue after each window, and publishes/credits only at the final copy. Rounded backing for every pool is resolved from the device pools and reserved before the first host pool pins, so an over-budget stack is refused with nothing allocated; registration then verifies the actual pinned bytes. File pages are read/written through the hosts' contiguous page runs or one bounded pageable scratch page, so no pinned dummy pages remain outside the ledger, and a segmented page write completes every short positive `write` count before its rename (zero progress, an invalid count or an I/O error fails that page, removing only its temp file and reservation). A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero; an abort while a window's H2D is still copied settles the request but holds the copy-owned host source, device destination and lease until the late fill ack, which drains them exactly once and never launches, stages, publishes or credits the aborted restore. Readback: `sglang:hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (236 checks). |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
@@ -235,7 +235,11 @@ Spans larger than the buffer arena stream instead of dropping: a write intent
 is split into page-aligned batches with one D2H, storage write and staging
 free per batch (beliefs published per batch, recurrent/side state with the
 final batch), and a restore fetches, loads and frees one page-aligned window
-at a time before one insert and one credit at the final copy.
+at a time before one insert and one credit at the final copy. Each segmented
+page write completes every short positive `write` count with the unwritten
+tail; zero progress, an invalid count or an I/O error fails that page before
+its rename and commit (only its temp file and reservation are cleaned), so a
+failed required page cannot publish its compound batch.
 
 The budget now resolves every host pool's rounded capacity from the device
 pools and memory configuration and reserves it *before* the first pool pins,
@@ -320,6 +324,18 @@ empty store):
 | post-drain | `hicache_host_used_tokens` 0, staging leases 0; fill committed `filled=95936 occupied=0 locked=0` |
 | host headroom | lowest `MemAvailable` 16.33 GiB; VRAM peak 91.60 GiB |
 
+Re-qualified on 2026-11-29 after the segmented page-write fix (the image
+carries both this and the H2D-abort drain change), one private serial run with
+a fresh empty store and the same serving shape: cold 96,000 IDs in 147.2 s
+with the same `bd3dd74d…` hash and 12 verifies; store 3,050 files /
+4,308,788,000 B; `/flush_cache` 0.46 s leaving every file; storage-only
+restore 3.88 s reporting `storage: 95936`, host/device 0 with the identical 24
+IDs and 12 verifies; 96 write / 63 read windows, pinned peak 81,649,680 B,
+lease high-water 68,390,928 B, refusals 0, host tokens and leases 0 after
+drain; lowest `MemAvailable` 15.81 GiB, VRAM peak 91.60 GiB. Evidence:
+`~/scratch/hicache-96k-sw.BuqlwY/` (`runtime/disk96.json`,
+`disk96.client.log`, `server_info.json`, `runtime/server.log`, `memory.log`).
+
 The restore lands on the page-aligned span, 95,936 tokens: patch 66's
 terminal split caps this aligned prompt at the last strictly interior page
 boundary, so the final 64 tokens run as their own suffix and the extend ends
@@ -379,7 +395,15 @@ its tokens. Abort now settles request admission and keeps the copy-owned
 allocations until the fill ack; that ack is cleanup-only and releases each
 once. The storage-fetch-in-flight cancel path is unchanged. The focused
 `tests/check_hicache_stream.py` drives both a nonfinal and the final window
-through that abort and the exact-once drain (208 checks).
+through that abort and the exact-once drain. The same file now covers the
+segmented write path's short-write handling: a capped writer's positive
+partial counts complete a real page file (only the unwritten tail is passed
+each time), zero progress, an over-count and an I/O error each fail before the
+rename with no page/metadata/temp file and only that page's reservation
+refunded, and a retry succeeds; a required KV page that short-writes in the
+compound tail window publishes neither its KV belief nor the recurrent state,
+and a retry stores the whole span byte-identically to a single-span store
+(236 checks).
 
 ## Prerequisites
 

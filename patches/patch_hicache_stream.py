@@ -19,7 +19,9 @@ permanently dropped (backup) or can never stage (restore).  This patch:
 * reads and writes file pages through the pool's contiguous page segments
   (or one bounded pageable scratch page for layouts without them), so the
   file backend no longer allocates unaccounted pinned dummy KV, indexer or
-  recurrent pages outside that ledger;
+  recurrent pages outside that ledger; a segmented write retries a short
+  positive count with the unwritten tail, and zero progress, an invalid
+  count or an I/O error fails the page before its rename and commit;
 * streams a write intent larger than the write window through page-aligned
   batches: one D2H launch, one storage write and one staging free per batch,
   the source pinned for the whole chain, each batch's beliefs published only
@@ -3091,6 +3093,28 @@ READ_PAGE_NEW = '''    def _note_scratch(self, delta: int) -> None:
             )
             return False
 
+    @staticmethod
+    def _write_all_bytes(f, view, label: str) -> None:
+        """Write every byte of ``view``; a short positive count continues.
+
+        ``FileIO.write`` may return a short positive count, so a page writer
+        must retry with the bytes not yet written instead of dropping the
+        remainder.  Zero progress, an invalid count or an I/O error raises:
+        the caller removes only its temp file and releases its reservation
+        before any rename or storage commit.
+        """
+        total = view.nbytes
+        written = 0
+        while written < total:
+            count = f.write(view[written:])
+            if not isinstance(count, int) or isinstance(count, bool):
+                raise IOError(f"Invalid write count for {label}: {count!r}")
+            if count <= 0 or count > total - written:
+                raise IOError(
+                    f"Short write for {label}: {count} of {total - written}"
+                )
+            written += count
+
     def _write_segments(self, storage_key: str, segments) -> bool:
         """Write the stored page bytes from the pool's page runs."""
         suffixed = self._get_suffixed_key(storage_key)
@@ -3108,11 +3132,16 @@ READ_PAGE_NEW = '''    def _note_scratch(self, delta: int) -> None:
             tmp_path = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
             with open(tmp_path, "wb", buffering=0) as f:
                 for segment in segments:
-                    f.write(
+                    self._write_all_bytes(
+                        f,
                         memoryview(
                             segment.view(torch.uint8).contiguous().numpy()
-                        )
+                        ),
+                        suffixed,
                     )
+                if os.fstat(f.fileno()).st_size != total:
+                    # A rename publishes a complete page only.
+                    raise IOError(f"Short file for {suffixed}")
             os.replace(tmp_path, tensor_path)
             self._evictor.commit(suffixed)
             if self.metadata_cache is not None:

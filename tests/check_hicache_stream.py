@@ -27,6 +27,14 @@ Covered here (VAL-STREAM-003 / VAL-STREAM-004):
   * incomplete write: a final storage batch the backend did not store keeps
     that window's KV belief and the recurrent state unpublished, leaves the
     earlier windows published, and frees staging, pin and lease;
+  * short page write: a segmented page write that returns a short positive
+    count completes with the unwritten tail (the file is byte-exact and only
+    each remaining slice is passed to ``write``), while zero progress, an
+    invalid count or an I/O error fails before the rename, leaving no page,
+    metadata or temp file and releasing only that page's reservation; a
+    retry then stores the page; a short write of a required page in the
+    compound tail window publishes neither that window's KV belief nor the
+    recurrent state, and a retry stores the whole span;
   * short write arena: a window whose staging is still held defers with its
     group, queue head and source pin intact, holds no lease, and stores every
     window once the arena frees;
@@ -54,6 +62,9 @@ Covered here (VAL-STREAM-003 / VAL-STREAM-004):
 
 from __future__ import annotations
 
+import builtins
+import contextlib
+import dataclasses
 import os
 import sys
 import types
@@ -2389,6 +2400,334 @@ def test_file_read_path() -> None:
     )
 
 
+class _GuardedFile:
+    """Real binary file whose ``write`` counts come from a controller."""
+
+    def __init__(self, raw, controller):
+        self._raw = raw
+        self._controller = controller
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._raw.close()
+
+    def write(self, view):
+        return self._controller(view, self._raw)
+
+    def fileno(self):
+        return self._raw.fileno()
+
+
+@contextlib.contextmanager
+def _short_writing(storage_mod, controller):
+    """Route the file backend's ``open(..., "wb")`` through a short writer."""
+    had_open = "open" in storage_mod.__dict__
+    original = storage_mod.__dict__.get("open", builtins.open)
+
+    def patched(path, mode="r", *args, **kwargs):
+        raw = original(path, mode, *args, **kwargs)
+        if mode == "wb":
+            return _GuardedFile(raw, controller)
+        return raw
+
+    storage_mod.open = patched
+    try:
+        yield
+    finally:
+        if had_open:
+            storage_mod.open = original
+        else:
+            del storage_mod.open
+
+
+def _capped_file_backend(name="stream-short", cap=1 << 20):
+    """A real store with eviction and metadata bookkeeping enabled."""
+    directory = __import__("tempfile").mkdtemp(prefix=f"hicache-{name}-")
+    base._TEMP_DIRS.append(directory)
+    config = dataclasses.replace(
+        base._storage_config(),
+        extra_config={"max_size": cap, "enable_metadata_cache": True},
+    )
+    return base.HiCacheFile(config, file_path=directory), directory
+
+
+def _page_transfer(key):
+    return PoolTransfer(
+        name=PoolName.KV,
+        host_indices=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+        keys=[key],
+    )
+
+
+def test_short_segment_write() -> None:
+    print("segmented page writes (short/zero/invalid/error):")
+    storage_mod = sys.modules["sglang.srt.mem_cache.hicache_storage"]
+    backend, directory = _capped_file_backend()
+    evictor = backend._evictor
+    pool = SegmentHostPool(PAGE_SIZE, 4, 4, fill=11)
+    backend.register_mem_host_pool_v2(pool, PoolName.KV)
+    expected = _page_bytes(pool).numpy().tobytes()
+    total = len(expected)
+
+    # The pre-fix path issued one unbuffered write per segment and ignored
+    # its count: a real short write leaves a truncated file behind.
+    legacy_path = os.path.join(directory, "legacy-short.bin")
+    legacy_calls = []
+
+    def cap_seven(view, raw):
+        legacy_calls.append(view.nbytes)
+        return raw.write(view[:7])
+
+    with _GuardedFile(open(legacy_path, "wb", buffering=0), cap_seven) as f:
+        f.write(memoryview(expected))
+    legacy = Path(legacy_path).read_bytes()
+    check(
+        "the pre-fix single write silently truncates the page",
+        legacy == expected[:7] and legacy_calls == [total],
+        f"len={len(legacy)} calls={legacy_calls}",
+    )
+    os.remove(legacy_path)
+
+    runtime_calls = []
+
+    def cap_seven_runtime(view, raw):
+        runtime_calls.append(view.nbytes)
+        return raw.write(view[:7])
+
+    with _short_writing(storage_mod, cap_seven_runtime):
+        ok = backend.batch_set_v2([_page_transfer("short-page")])[PoolName.KV][0]
+    short_key = backend._get_suffixed_key("short-page")
+    stored = (Path(directory) / f"{short_key}.bin").read_bytes()
+    remaining = []
+    left = total
+    while left:
+        remaining.append(left)
+        left -= min(7, left)
+    check(
+        "a positive partial count completes the page",
+        ok and stored == expected,
+        f"ok={ok} len={len(stored)}",
+    )
+    check(
+        "each write receives only the unwritten tail",
+        runtime_calls == remaining,
+        f"calls={runtime_calls} expected={remaining}",
+    )
+    check(
+        "the completed page is renamed and reserved exactly once",
+        not any(name.startswith(".") for name in os.listdir(directory))
+        and evictor._total_bytes == total
+        and short_key in evictor._lru
+        and not evictor._pending_writes
+        and backend.metadata_cache.contains(short_key),
+        f"bytes={evictor._total_bytes}",
+    )
+
+    before = {
+        name: (Path(directory) / name).read_bytes()
+        for name in os.listdir(directory)
+    }
+
+    def failed_page(key, mode, label):
+        calls = []
+
+        def controller(view, raw):
+            calls.append(view.nbytes)
+            if mode == "zero":
+                return 0
+            if mode == "over":
+                return view.nbytes + 1
+            raise OSError("injected write error")
+
+        with _short_writing(storage_mod, controller):
+            ok = backend.batch_set_v2([_page_transfer(key)])[PoolName.KV][0]
+        suffixed = backend._get_suffixed_key(key)
+        names = os.listdir(directory)
+        after = {
+            name: (Path(directory) / name).read_bytes() for name in names
+        }
+        check(f"{label} fails the page", ok is False)
+        check(
+            f"{label} leaves no page, metadata or temp file",
+            not (Path(directory) / f"{suffixed}.bin").exists()
+            and not any(name.startswith(".") for name in names)
+            and not backend.metadata_cache.contains(suffixed)
+            and not backend.exists(key),
+        )
+        check(
+            f"{label} releases only its reservation and keeps other pages",
+            evictor._total_bytes == total
+            and suffixed not in evictor._lru
+            and not evictor._pending_writes
+            and after == before,
+            f"bytes={evictor._total_bytes}",
+        )
+        return calls
+
+    zero_calls = failed_page("zero-page", "zero", "a zero-progress write")
+    check(
+        "a zero-progress write stops after one attempt",
+        zero_calls == [total],
+        f"calls={zero_calls}",
+    )
+    failed_page("invalid-page", "over", "an over-count write")
+    failed_page("error-page", "error", "an I/O error")
+
+    for key in ("zero-page", "error-page"):
+        ok = backend.batch_set_v2([_page_transfer(key)])[PoolName.KV][0]
+        suffixed = backend._get_suffixed_key(key)
+        stored = (Path(directory) / f"{suffixed}.bin").read_bytes()
+        check(
+            f"a failed page succeeds on retry ({key})",
+            ok
+            and stored == expected
+            and not any(
+                name.startswith(".") for name in os.listdir(directory)
+            )
+            and backend.metadata_cache.contains(suffixed),
+            f"ok={ok} len={len(stored)}",
+        )
+    check(
+        "the retried pages join the earlier reservation",
+        evictor._total_bytes == 3 * total and not evictor._pending_writes,
+        f"bytes={evictor._total_bytes}",
+    )
+
+
+def test_short_write_compound_batch() -> None:
+    print("short page write in the compound tail window:")
+    storage_mod = sys.modules["sglang.srt.mem_cache.hicache_storage"]
+    env = base.make_pipeline(kv_pages=1)
+    pipeline = env.pipeline
+    budget = pipeline.staging_budget
+    beliefs = env.cache.storage_existence_cache
+    kv_host = env.pools[PoolName.KV].host_pool
+    directory = Path(env.backend_dir)
+    # Every host pool exposes its page runs, so this run writes through the
+    # segmented page path (the pin's fallback ``set`` is not exercised).
+    def pagelike_segments(pool, offset):
+        page = int(offset) // pool.page_size
+        return [
+            pool.data[page * pool.page_size : (page + 1) * pool.page_size]
+            .reshape(-1)
+        ]
+
+    for entry in env.pools.values():
+        entry.host_pool.page_contiguous_segments = types.MethodType(
+            pagelike_segments, entry.host_pool
+        )
+    tail_bytes = (
+        env.devices[PoolName.KV]
+        .data[NUM_TOKENS - PAGE_SIZE : NUM_TOKENS]
+        .reshape(-1)
+        .numpy()
+        .tobytes()
+    )
+    writes = []
+
+    def fail_tail(view, raw):
+        writes.append(bytes(view))
+        if bytes(view) == tail_bytes:
+            return 0
+        return raw.write(view)
+
+    pipeline.enqueue_backup_intent(NODE_ID)
+    batches = 0
+    with _short_writing(storage_mod, fail_tail):
+        for _ in range(64):
+            pipeline.flush_pending_writes()
+            while pipeline.ongoing_write_through:
+                ack = next(iter(pipeline.ongoing_write_through))
+                pipeline.finish_backup_ack(ack)
+            if pipeline.ongoing_backup:
+                operation = next(iter(pipeline.ongoing_backup))
+                pipeline.finish_storage_write_ack(
+                    operation,
+                    env.controller.storage_completed.get(operation),
+                )
+                batches += 1
+                continue
+            if not pipeline.streamed_backups:
+                break
+        else:
+            raise AssertionError("streamed write did not drain")
+
+    check(
+        "every window of the span was attempted once",
+        batches == NUM_PAGES and writes.count(tail_bytes) == 1,
+        f"batches={batches} tail={writes.count(tail_bytes)}",
+    )
+    check(
+        "the failed required page publishes no tail KV belief",
+        not beliefs.covers_all(PoolName.KV, HASHES[-1:], extra_cover=())
+        and not beliefs.covers_all(
+            PoolName.INDEXER, HASHES[-1:], extra_cover=()
+        ),
+    )
+    check(
+        "the incomplete compound batch publishes no recurrent state",
+        not beliefs.covers_all(PoolName.MAMBA, HASHES[-1:], extra_cover=()),
+    )
+    check(
+        "the completed windows stay published",
+        all(
+            beliefs.covers_all(PoolName.KV, [digest], extra_cover=())
+            for digest in HASHES[:-1]
+        ),
+    )
+    tail_key = env.backend._get_suffixed_key(HASHES[-1])
+    check(
+        "the failed page leaves no file or temp behind",
+        not (directory / f"{tail_key}.bin").exists()
+        and not any(name.startswith(".") for name in os.listdir(directory)),
+        str(sorted(os.listdir(directory))),
+    )
+    check(
+        "the group frees its staging, pin and lease",
+        not pipeline.streamed_backups
+        and not pipeline.ongoing_backup
+        and kv_host.available_size() == kv_host.size
+        and budget.leased_bytes == 0
+        and pipeline.write_staged_tokens_ == 0,
+    )
+    check(
+        "only the completed windows are counted",
+        budget.windows_write == NUM_PAGES - 1,
+        f"windows={budget.windows_write}",
+    )
+
+    # The same intent retried without the fault stores the whole span.
+    write_stream(env)
+    check(
+        "the retry publishes every KV page and the recurrent tail",
+        beliefs.covers_all(PoolName.KV, HASHES, extra_cover=())
+        and beliefs.covers_all(PoolName.MAMBA, [HASHES[-1]], extra_cover=()),
+    )
+    check(
+        "the retried span has no temp files left",
+        not any(name.startswith(".") for name in os.listdir(directory)),
+        str(sorted(os.listdir(directory))),
+    )
+    single = base.make_pipeline(kv_pages=16)
+    base.write_node(single)
+    names = sorted(os.listdir(directory))
+    check(
+        "the retried store matches a single-span store's files",
+        names == sorted(os.listdir(single.backend_dir)),
+        f"{names} vs {sorted(os.listdir(single.backend_dir))}",
+    )
+    check(
+        "the retried store is byte-identical to a single-span store",
+        all(
+            (directory / name).read_bytes()
+            == (Path(single.backend_dir) / name).read_bytes()
+            for name in names
+        ),
+    )
+
+
 def test_generic_page_get() -> None:
     print("generic page get:")
     controller_py = base.ROOT / "srt/managers/cache_controller.py"
@@ -2606,6 +2945,8 @@ def main() -> int:
         test_preflight_budget()
         test_segment_contract()
         test_file_read_path()
+        test_short_segment_write()
+        test_short_write_compound_batch()
         test_generic_page_get()
         test_prepin_wiring()
         test_stats_readback()
