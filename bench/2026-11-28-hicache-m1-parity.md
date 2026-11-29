@@ -41,6 +41,15 @@ This is not the historical `rollout61` cold/device ID mismatch. The clean
 trial build was never able to run its cold arm before the scheduling fix. No
 numerical patch from that investigation, or any other, was imported.
 
+The historical mismatch was reproduced separately, in the archived rollout61
+image's own diagnostic configuration (retained cache, `shortest-prefill-first`,
+4,096 context and an 8,192-token device pool): cold A/B started `248046`, the
+1,984-token device hit started `220`, first difference index 0, tier
+`device:1984, host:0, storage:0`. That observation belongs to the archived
+configuration, not this path, and is recorded with its raw IDs and honest
+cold-tail divergence in
+[the historical divergence note](2026-11-29-hicache-historical-divergence.md).
+
 ## Correction
 
 Patch 66's fsched path now builds its candidate view with
