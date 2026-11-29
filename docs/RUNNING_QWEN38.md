@@ -153,34 +153,76 @@ Everything else (GDN, QSA prefill attention and indexer projections, the
 HyperConnection layers other than the mix, fused sigmoid-mul, n-gram hashing)
 is pure Triton upstream and runs unmodified.
 
-### HiCache trial: short parity entry point (M1)
+### HiCache trial: private build and launch
 
-The disk HiCache work is opt-in and never part of the production image. Build
-the trial profile and run it only as a private container (`--network none`,
-loopback `127.0.0.1:18038`, exact target/draft/PLE/presharded/Q8 assets mounted
-read-only, private file cache on local disk):
+The disk HiCache work is opt-in and never part of the production image or a
+systemd deployment. Production `strix-halo-sglang:dev` keeps native prefix
+caching only; the `hicache-trial` Dockerfile step asserts that the trial
+fences and helpers are absent. Building or running the trial does not change
+production tags, unit files, drop-ins or the running service, and no
+production rollout is implied by this work.
+
+Build a separate trial image (the profile name is `hicache-trial`; plain
+`trial` is not a profile):
 
 ```sh
 docker build --build-arg SGLANG_BACKPORT_PROFILE=hicache-trial \
     -t strix-halo-sglang:hicache-mission .
 ```
 
-The trial serving shape adds these flags to the production NEXTN
-3/1/4 command:
+Run it only as a private, network-disabled container on container loopback:
+
+- `--network none`, no published host port; the server binds
+  `127.0.0.1:18038` and clients run through `docker exec` (or an explicitly
+  tunneled private path).
+- Exact assets mounted read-only. The tested host paths are the target
+  `/opt/llm/models/Qwen3.8-Flash-Next-AWQ-INT4-ple-fp8` at `/models/qwen38`,
+  the fused draft `/home/llm/scratch/qwen38-draft-int4-fused-bf16` at
+  `/models/qwen38-draft`, the matching PLE table and completion marker under
+  `/opt/llm/mtp65.cHeQ7b` at `/ple`, the verified presharded target
+  `/opt/llm/presharded-stock/target` at `/presharded/target`, the draft dump
+  `/home/llm/scratch/qwen38-draft-fused-bf16-dump` at `/presharded/draft`,
+  and the native Q8 sidecar `/home/llm/.local/share/qwen38-qsa-q8/TP-1-v2-m1a651b05`
+  at `/qsa-q8`. Never write, chmod, delete or rebuild these assets.
+- A fresh private L3 directory on local disk, for example
+  `/home/llm/scratch/<unique>/storage`, bind-mounted at `/storage` and set as
+  `SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR`. Never put it on tmpfs and never
+  point it at `/opt/llm` caches or the PLE directory.
+- A scratch `runtime/` directory at `/work` for logs, client JSON and the
+  writable Triton/Inductor cache. The tested container runs as UID 0 with
+  capabilities dropped, `no-new-privileges`, the default seccomp profile and
+  only `/dev/kfd` plus `/dev/dri/renderD128`.
+- The stock loader asks for a writable shared mapping of the PLE table even
+  when it reuses one. The tested launcher supplies a private `sitecustomize.py`
+  adapter on `PYTHONPATH` that switches only that verified table mapping to
+  read-only and fails on any attempted regeneration. That adapter is a
+  test-only aid, not shipped in the image; do not work around it by chmodding
+  or rewriting the table.
+
+The trial serving shape adds these flags to the production NEXTN 3/1/4
+command:
 
 ```text
+--host 127.0.0.1 --port 18038 --enable-metrics
 --enable-hierarchical-cache --hicache-host-memory-mode buffer_only
---hicache-storage-backend file --hicache-size 3
---hicache-write-policy write_through
---enable-metrics
+--hicache-storage-backend file --hicache-write-policy write_through
+--schedule-policy fsched --chunked-prefill-size 2048 --enable-mixed-chunk
+--context-length 262144 --max-total-tokens 524288
 ```
 
-`--hicache-size 3` is a 3 GB host staging pool, not a smaller device pool:
-`/server_info` must still report context 262,144 and effective KV 524,288.
-Set `SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR` to a fresh empty directory for
-cold arms; it is the L3 file store, separate from the PLE table. The PLE
-table is mounted read-only through the tested readiness adapter; never
-chmod or rewrite it.
+M1 used `--hicache-size 3` (a 3 GB host staging pool). M2/M3 instead use
+`--hicache-size 0 --hicache-ratio 0.003` plus
+`SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912` in the launcher environment
+(a resolved host KV pool of about 1,600 tokens, rounded up to 25 pages, plus
+the recurrent share). Neither form may shrink the device pool: `/server_info`
+must still report context 262,144 and effective KV 524,288.
+
+The measured M2/M3 shape also used
+`--cuda-graph-max-bs-decode 12 --max-running-requests 12
+--max-mamba-cache-size 60 --mamba-ssm-dtype bfloat16`, the production
+PLE/presharded/Q8/MoE/parser flags and `--skip-server-warmup`; the launch and
+preflight must read the resolved values back from `/server_info` rather than
+trusting the command line.
 
 The fsched HiCache exception is narrower than the flag pair: it starts only
 on the unified radix tree with the loaded
@@ -189,6 +231,8 @@ on the unified radix tree with the loaded
 Plain decode (MTP off) with these HiCache flags, another model, EAGLE3 or
 FROZEN_KV_MTP, and a non-unified tree all fail startup instead of entering
 the buffer-only lifecycle.
+
+### HiCache trial: short parity entry point (M1)
 
 With the private server running, the real-mode parity entry point sends the
 fixed 1,985-token fixture and checks cold A, cold B, then A with the device
@@ -458,6 +502,69 @@ refunded, and a retry succeeds; a required KV page that short-writes in the
 compound tail window publishes neither its KV belief nor the recurrent state,
 and a retry stores the whole span byte-identically to a single-span store
 (236 checks).
+
+### HiCache trial: memory model, verified scope and limits
+
+Three different resources are easy to confuse in this trial:
+
+- **Pinned HiCache staging** is the host memory the transfer engines register
+  for D2H/H2D windows. On this UMA box it is charged against the device carve,
+  not free system memory. Patch 67 resolves every audited pool's rounded
+  capacity and reserves it *before* the first pin, then verifies the actual
+  pinned bytes at registration. M2/M3 must keep the aggregate at or below
+  `SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912` (512 MiB) through startup,
+  writes, reads and idle; the measured startup backing is 81,649,680 B.
+  M1's `--hicache-size 3` shape predates the hard cap and pins a ~3 GB host
+  pool; it was not required to meet the 512 MiB bound.
+- **The L3 file store** is ordinary private files on local disk (the
+  `SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR` directory). The Linux page cache
+  that serves those reads is reclaimable memory, not pinned staging, and is
+  not counted against the 512 MiB cap. The measured M2 96k namespace was
+  4,308,788,000 B in 3,050 files; the M3 full namespace was 6,893,900,640 B
+  in 8,244 files. Reserve disk before a run: the live `--fixture full` arm
+  checks for 18 GiB free and bounds the namespace by 16 GiB. It never deletes
+  anything.
+- **The PLE table** is the separate ~51 GB file-backed n-gram table (fp8
+  conversion), read on demand through its own mmap/hotset path. It is neither
+  HiCache staging nor the L3 store. Mount it read-only; never write or delete
+  it as part of a cache test.
+
+Eviction is also split by layer. `/flush_cache` removes the private GPU radix
+tree only and leaves every L3 file in place; the follow-up request must then
+report `storage:<cached>, host:0, device:0`. Deleting store files removes the
+disk tier itself; do that only between runs and only for a directory the
+trial created.
+
+What was actually verified (2026-11-29, private serial containers, the exact
+target and fused draft, `fsched`, real NEXTN 3/1/4, full 524,288-token device
+pool):
+
+| case | cached tokens restored from `storage` only | result |
+| --- | ---: | --- |
+| M1 short | 1,984 | native 24-ID reference, 10 verifies |
+| M2 streamed 96k | 95,936 | same-run cold 24 IDs, 12 verifies (12/36) |
+| M3 full context | 262,080 | same-run cold 24 IDs, 11 verifies (12/33) |
+
+All three report `host:0, device:0`, zero host-owned prefixes and zero live
+staging leases after drain; M2/M3 pinned peak stayed at 81,649,680 B and the
+lease high-water at 71,798,800 B, both under the cap. The full-size namespace
+peaked at 91.68 GiB VRAM of 96 GiB and the lowest host `MemAvailable` was
+13.32 GiB, 3.32 GiB above the unchanged 10 GiB reserve.
+
+The CPU gate is the same command for every milestone and replays both build
+profiles against the unchanged pin:
+
+```sh
+TMPDIR=/var/tmp mise exec -- python tests/check_patches.py --test-hicache-disk
+```
+
+Not verified and not changed by this work: any production rollout or
+enablement, throughput or latency improvement, reboot/restart persistence of
+the L3 store, arbitrary concurrent byte parity, other models or draft
+algorithms, and MTP-off/EAGLE3/FROZEN_KV_MTP configurations (the fsched
+HiCache exception refuses them at startup). Enabling HiCache in production
+remains a separate decision; no default, unit, drop-in or image tag is
+changed by this trial.
 
 ## Prerequisites
 

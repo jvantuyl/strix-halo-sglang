@@ -33,6 +33,59 @@ Tested on Fedora 43 host, ROCm 7.13 nightly, PyTorch 2.13.
 
 Hardware tested: AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 61.7 GB GTT. If you've run this on a different Strix Halo SKU please open an issue with results.
 
+## Disk-backed prefix cache (opt-in trial)
+
+Qwen3.8 can back its prefix cache with the local file system, so a prefill
+prefix survives an idle GPU cache flush and a later request restores the
+matching KV, recurrent and indexer state from disk. This is a **private,
+opt-in trial** for the exact Qwen3.8 target and fused draft: it is not built
+into `strix-halo-sglang:dev`, no default or systemd unit enables it, and the
+production Dockerfile step only asserts that the trial changes are absent.
+The authoritative build, launch, validation and measured-limits recipe is in
+[the Qwen3.8 runbook](docs/RUNNING_QWEN38.md#hicache-trial-private-build-and-launch).
+
+Build the separate trial image (do not retag the production image):
+
+```bash
+docker build --build-arg SGLANG_BACKPORT_PROFILE=hicache-trial \
+    -t strix-halo-sglang:hicache-mission .
+```
+
+Run it only as a private container: `--network none`, container loopback
+`127.0.0.1:18038` with no host port published, the exact target, fused draft,
+PLE table and presharded/Q8 assets mounted read-only, and a fresh private L3
+store (`SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR`) on local disk. The verified
+serving shape keeps context `262,144` and the full `524,288`-token effective
+device KV pool, with `--schedule-policy fsched`, real NEXTN 3/1/4,
+`--hicache-host-memory-mode buffer_only`, `--hicache-storage-backend file` and
+`SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912`.
+
+Validation entry points:
+
+```bash
+# CPU: both build profiles replayed against the pin, plus the file-backend cases
+TMPDIR=/var/tmp mise exec -- python tests/check_patches.py --test-hicache-disk
+
+# Live: cold write-through, drain, private /flush_cache (files stay), disk-only repeat
+HICACHE_TRIAL_CONTAINER=<trial-container> HICACHE_STORAGE_DIR=/storage \
+    python3 tests/live_hicache_short_parity.py --disk --out disk.json
+```
+
+The live script checks `/server_info` and sends fixed synthetic IDs to
+`/generate`; it refuses a non-empty store and never deletes files or model
+assets. Private eviction is `/flush_cache`, which clears only the private GPU
+tree and leaves the L3 files in place. The 512 MiB cap is pinned HiCache
+staging only (charged against the device carve on this UMA box); it is not the
+L3 files on disk, the reclaimable Linux page cache that serves their reads, or
+the separate ~51 GB read-only PLE table.
+
+Verified on 2026-11-29 with exact 24-output-token parity against fresh cold
+runs at 1,984, 95,936 and 262,080 cached tokens restored from `storage` only,
+and zero host-owned prefixes after drain. The streamed 96k and full-context
+cases kept pinned staging at 81,649,680 B under the 512 MiB cap. Production
+rollout, throughput and restart/reboot durability were not tested and are not
+changed by this work.
+
 ## Quickstart
 
 Build the image:
