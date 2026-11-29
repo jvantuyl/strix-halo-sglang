@@ -12,8 +12,14 @@ permanently dropped (backup) or can never stage (restore).  This patch:
 
 * adds one aggregate staging budget over every unique host backing the
   buffer-mode stack owns (idle pools, KV staging, SWA/recurrent/sidecar
-  auxiliary staging), with a high-water readback and refusal of over-budget
-  allocations;
+  auxiliary staging), planned and reserved from the rounded capacity before
+  the first host pool pins memory, with refusal of an over-budget
+  configuration before any pin and separate actual-pinned (allocated,
+  current, peak) and bounded pageable-scratch readback;
+* reads and writes file pages through the pool's contiguous page segments
+  (or one bounded pageable scratch page for layouts without them), so the
+  file backend no longer allocates unaccounted pinned dummy KV, indexer or
+  recurrent pages outside that ledger;
 * streams a write intent larger than the write window through page-aligned
   batches: one D2H launch, one storage write and one staging free per batch,
   the source pinned for the whole chain, each batch's beliefs published only
@@ -91,6 +97,25 @@ def patch_production(root: Path) -> None:
         raise SystemExit(f"production fsched guard changed unexpectedly: {scheduler}")
     if "_fsched_staged_eligible" in sched or "_fsched_hicache_trial_allowed" in sched:
         raise SystemExit(f"trial fsched hook leaked into production: {scheduler}")
+    # Trial-only pre-pin plan and page-segment I/O must not reach production.
+    for path, marker in (
+        (src / "mem_cache/pool_host/base.py", "BufferBackingPlan"),
+        (src / "mem_cache/pool_host/base.py", "page_contiguous_segments"),
+        (src / "mem_cache/pool_host/mha.py", "page_contiguous_segments"),
+        (src / "mem_cache/pool_host/mamba.py", "page_contiguous_segments"),
+        (src / "mem_cache/pool_host/qsa.py", "plan_host_backing"),
+        (src / "mem_cache/hicache_storage.py", "batch_get_segments"),
+        (src / "managers/cache_controller.py", "batch_get_segments"),
+        (
+            src / "mem_cache/hybrid_cache/hybrid_pool_assembler.py",
+            "plan_buffer_backing",
+        ),
+    ):
+        if not path.is_file():
+            # qsa.py is trial-only in this image; production never writes it.
+            continue
+        if marker in path.read_text():
+            raise SystemExit(f"trial staging helper leaked into production: {path}")
     print("hicache-stream: production profile guards intact; no windowing applied")
 
 
@@ -113,7 +138,7 @@ PIPELINE_IMPORTS_NEW = """import logging
 import os
 from array import array
 from collections import deque
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import msgspec
 import torch
@@ -160,35 +185,148 @@ class BufferStagingBudgetExceeded(RuntimeError):
     """The configured aggregate staging backing exceeds its budget."""
 
 
-class BufferStagingBudget:
-    """Aggregate byte cap plus high-water readback for buffer-mode staging.
+def _pinned_backing_bytes(host_pool) -> int:
+    """Pinned bytes one host pool really allocates, idle slots included.
 
-    ``register`` records each unique host pool's real pinned backing once
-    (keyed by pool object identity, so a sidecar that aliases another pool's
-    slots is not double-counted).  ``lease``/``release`` track the transient
-    window bytes on top; an over-budget lease is refused with a counter.
+    ``pinned_backing_bytes`` is exact where the rounded token capacity does
+    not describe the allocation (page-pool layouts); the default formula is
+    the same one every ``HostKVCache`` sizes itself with.
+    """
+    exact = getattr(host_pool, "pinned_backing_bytes", None)
+    if exact is not None:
+        return max(0, int(exact() if callable(exact) else exact))
+    size = int(getattr(host_pool, "size", 0) or 0)
+    per_token = int(getattr(host_pool, "size_per_token", 0) or 0)
+    return max(0, size * per_token)
+
+
+class BufferBackingPlan(NamedTuple):
+    """Pre-pin backing plan for the buffer-mode stack.
+
+    ``pools`` are ``(pool name, rounded pinned bytes)`` in registration
+    order; ``kv_page_bytes`` is the KV page size the lease arithmetic uses.
+    """
+
+    pools: list
+    kv_page_bytes: int
+
+
+class BufferStagingBudget:
+    """Aggregate pinned backing cap plus lease/scratch readback.
+
+    The pinned figure is the *actual unique backing* every registered pool
+    allocates, idle or active.  ``from_plan`` reserves the rounded plan
+    before the first pool pins memory, so an over-budget configuration is
+    refused without allocating anything; ``register`` then verifies each
+    real pool against its reservation.  Staging leases track use of that
+    same backing and are reported separately from the pinned bytes, and
+    bounded pageable I/O scratch is counted apart from both.
     """
 
     def __init__(self, limit_bytes: int, kv_page_bytes: int):
         self.limit_bytes = max(0, int(limit_bytes))
         self.kv_page_bytes = max(1, int(kv_page_bytes))
-        self._backing: dict[int, tuple[str, int]] = {}
+        self._planned: dict[str, int] = {}
+        self._backing: dict[str, int] = {}
+        self._backing_objects: dict[int, str] = {}
+        self._scratch: dict[str, int] = {}
+        self.reserved_bytes = 0
         self.backing_bytes = 0
+        self.pinned_allocated_bytes = 0
+        self.pinned_current_bytes = 0
+        self.pinned_peak_bytes = 0
+        self.scratch_reserved_bytes = 0
+        self.scratch_live_bytes = 0
+        self.scratch_peak_bytes = 0
         self.leased_bytes = 0
         self.peak_leased_bytes = 0
         self.windows_write = 0
         self.windows_read = 0
         self.refusals = 0
 
-    def register(self, name, host_pool) -> None:
-        key = id(host_pool)
-        if key in self._backing:
+    @classmethod
+    def from_plan(
+        cls, plan: BufferBackingPlan, limit_bytes: int
+    ) -> "BufferStagingBudget":
+        """Reserve the rounded backing, then refuse over-budget configs.
+
+        Runs before the first host pool pins memory: no pool exists yet, so
+        raising here cannot have allocated any HiCache backing.
+        """
+        budget = cls(limit_bytes=limit_bytes, kv_page_bytes=plan.kv_page_bytes)
+        for name, nbytes in plan.pools:
+            budget.reserve(name, nbytes)
+        budget.enforce()
+        return budget
+
+    def reserve(self, name, nbytes: int) -> None:
+        """Book the rounded bytes one planned pool is about to pin."""
+        name = str(name)
+        nbytes = max(0, int(nbytes))
+        if name in self._planned or name in self._backing:
             return
-        size = int(getattr(host_pool, "size", 0) or 0)
-        per_token = int(getattr(host_pool, "size_per_token", 0) or 0)
-        nbytes = max(0, size * per_token)
-        self._backing[key] = (str(name), nbytes)
+        self._planned[name] = nbytes
+        self.reserved_bytes += nbytes
+        self._add_pinned(nbytes)
+
+    def register(self, name, host_pool) -> None:
+        """Verify a reserved pool's real backing (or count it post-pin)."""
+        key = id(host_pool)
+        name = str(name)
+        if key in self._backing_objects or name in self._backing:
+            return
+        nbytes = _pinned_backing_bytes(host_pool)
+        planned = self._planned.get(name)
+        if planned is not None and planned != nbytes:
+            raise BufferStagingBudgetExceeded(
+                f"HiCache staging plan for pool {name} reserved {planned} "
+                f"bytes but the pool pinned {nbytes}"
+            )
+        if self.limit_bytes:
+            # Either the plan is replaced by its verified size or a pool that
+            # was never planned is counted here; refuse before mutating.
+            total = (
+                self.backing_bytes
+                + self.reserved_bytes
+                - (planned or 0)
+                + nbytes
+            )
+            if total > self.limit_bytes:
+                raise BufferStagingBudgetExceeded(
+                    f"HiCache buffer-mode host backing {total} bytes exceeds "
+                    f"{HICACHE_STAGING_BUDGET_ENV}={self.limit_bytes} "
+                    f"({self.describe()})"
+                )
+        self._backing_objects[key] = name
+        if planned is not None:
+            self._planned.pop(name)
+            self.reserved_bytes -= planned
+            self.pinned_allocated_bytes -= planned
+            self.pinned_current_bytes -= planned
+        self._backing[name] = nbytes
         self.backing_bytes += nbytes
+        self._add_pinned(nbytes)
+
+    def _add_pinned(self, nbytes: int) -> None:
+        nbytes = max(0, int(nbytes))
+        self.pinned_allocated_bytes += nbytes
+        self.pinned_current_bytes += nbytes
+        self.pinned_peak_bytes = max(
+            self.pinned_peak_bytes, self.pinned_current_bytes
+        )
+
+    def register_scratch(self, name, nbytes: int) -> None:
+        """Book the bounded pageable scratch page a pool may need."""
+        name = str(name)
+        nbytes = max(0, int(nbytes))
+        if name in self._scratch or nbytes <= 0:
+            return
+        self._scratch[name] = nbytes
+        self.scratch_reserved_bytes += nbytes
+
+    def note_scratch_live(self, delta: int) -> None:
+        self.scratch_live_bytes = max(0, self.scratch_live_bytes + int(delta))
+        self.scratch_peak_bytes = max(self.scratch_peak_bytes, self.scratch_live_bytes)
 
     def can_lease(self, nbytes: int) -> bool:
         if nbytes <= 0:
@@ -217,22 +355,45 @@ class BufferStagingBudget:
     def release(self, nbytes: int) -> None:
         self.leased_bytes = max(0, self.leased_bytes - max(0, int(nbytes)))
 
+    def enforce(self) -> None:
+        """Refuse when the pinned backing (reserved or real) exceeds the cap."""
+        if not self.limit_bytes:
+            return
+        total = self.backing_bytes + self.reserved_bytes
+        if total > self.limit_bytes:
+            raise BufferStagingBudgetExceeded(
+                "HiCache buffer-mode host backing "
+                f"{total} bytes exceeds "
+                f"{HICACHE_STAGING_BUDGET_ENV}={self.limit_bytes} "
+                f"({self.describe()})"
+            )
+
     def snapshot(self) -> dict:
         return {
             "limit_bytes": self.limit_bytes,
             "backing_bytes": self.backing_bytes,
+            "reserved_bytes": self.reserved_bytes,
+            "pinned_allocated_bytes": self.pinned_allocated_bytes,
+            "pinned_current_bytes": self.pinned_current_bytes,
+            "pinned_peak_bytes": self.pinned_peak_bytes,
+            "scratch_reserved_bytes": self.scratch_reserved_bytes,
+            "scratch_live_bytes": self.scratch_live_bytes,
+            "scratch_peak_bytes": self.scratch_peak_bytes,
+            # Lease peak, not pinned bytes: a lease reuses registered backing.
             "high_water_bytes": self.peak_leased_bytes,
             "leased_bytes": self.leased_bytes,
             "windows_write": self.windows_write,
             "windows_read": self.windows_read,
             "refusals": self.refusals,
-            "pools": dict(self._backing.values()),
+            "pools": {**self._planned, **self._backing},
         }
 
     def describe(self) -> str:
-        return ", ".join(
-            f"{name}={nbytes}" for name, nbytes in sorted(self._backing.values())
+        parts = [f"{name}={nbytes}" for name, nbytes in sorted(self._backing.items())]
+        parts.extend(
+            f"planned:{name}={nbytes}" for name, nbytes in sorted(self._planned.items())
         )
+        return ", ".join(parts)
 '''
 
 INTENT_OLD = """    snapshot: BufferBackupSnapshot
@@ -386,36 +547,52 @@ INIT_NEW = """        self.staging_budget = self._build_staging_budget()
         self.reset()
 
     def _build_staging_budget(self) -> BufferStagingBudget:
-        \"\"\"Register every unique host pool's real pinned backing, once.
+        \"\"\"Adopt the pre-pin plan, verify it and count pageable scratch.
 
-        Idle pools and auxiliary pools count even while unused and the
-        recurrent pool is registered like any other: the budget caps backing,
-        not traffic.  An over-budget configuration refuses to start instead
-        of silently over-allocating.
+        The pool assembler reserves the rounded backing from its plan before
+        the first host pool pins memory; here each real pool is verified
+        against its reservation, any pool outside the plan is counted, and
+        the bounded pageable I/O scratch a fallback layout needs is booked.
+        Idle pools, the recurrent slot and auxiliary staging all count.
         \"\"\"
         host = self._cache.cache_controller.mem_pool_host
         kv_entry = host.entry_map[PoolName.KV]
-        budget = BufferStagingBudget(
-            limit_bytes=_staging_budget_limit_bytes(),
-            kv_page_bytes=max(
-                1,
-                int(kv_entry.host_pool.page_size)
-                * int(kv_entry.host_pool.size_per_token),
-            ),
-        )
+        budget = getattr(self._cache, "_trial_staging_budget", None)
+        if budget is None:
+            budget = BufferStagingBudget(
+                limit_bytes=_staging_budget_limit_bytes(),
+                kv_page_bytes=max(
+                    1,
+                    int(kv_entry.host_pool.page_size)
+                    * int(kv_entry.host_pool.size_per_token),
+                ),
+            )
         for name, entry in host.entry_map.items():
             budget.register(name, entry.host_pool)
-        if budget.limit_bytes and budget.backing_bytes > budget.limit_bytes:
-            raise BufferStagingBudgetExceeded(
-                "HiCache buffer-mode host backing "
-                f"{budget.backing_bytes} bytes exceeds "
-                f"{HICACHE_STAGING_BUDGET_ENV}={budget.limit_bytes} "
-                f"({budget.describe()})"
+            segments_of = getattr(
+                entry.host_pool, "page_contiguous_segments", None
             )
+            if segments_of is None or segments_of(0) is None:
+                budget.register_scratch(
+                    name,
+                    max(
+                        1,
+                        int(entry.host_pool.page_size)
+                        * int(entry.host_pool.size_per_token),
+                    ),
+                )
+        budget.enforce()
+        cc = self._cache.cache_controller
+        cc.staging_budget = budget
+        backend = getattr(cc, "storage_backend", None)
+        if backend is not None:
+            backend.staging_budget = budget
         logger.info(
-            "HiCache staging budget: limit=%d backing=%d (%s)",
+            "HiCache staging budget: limit=%d pinned=%d (peak %d) scratch=%d (%s)",
             budget.limit_bytes,
-            budget.backing_bytes,
+            budget.pinned_current_bytes,
+            budget.pinned_peak_bytes,
+            budget.scratch_reserved_bytes,
             budget.describe(),
         )
         return budget
@@ -1734,10 +1911,16 @@ STATS_OLD = """    # HiCache metrics
 STATS_NEW = """    # HiCache metrics
     hicache_host_used_tokens: int = 0
     hicache_host_total_tokens: int = 0
-    # Buffer-mode staging budget (trial): unique host backing, its high-water
-    # lease mark and the completed window counts.
+    # Buffer-mode staging budget (trial): actual unique pinned backing
+    # (allocated/current/peak), bounded pageable I/O scratch, and the
+    # separate staging-lease high-water plus window counts.
     hicache_staging_limit_bytes: int = 0
     hicache_staging_backing_bytes: int = 0
+    hicache_staging_pinned_allocated_bytes: int = 0
+    hicache_staging_pinned_current_bytes: int = 0
+    hicache_staging_pinned_peak_bytes: int = 0
+    hicache_staging_scratch_reserved_bytes: int = 0
+    hicache_staging_scratch_peak_bytes: int = 0
     hicache_staging_high_water_bytes: int = 0
     hicache_staging_leased_bytes: int = 0
     hicache_staging_windows_write: int = 0
@@ -1762,6 +1945,36 @@ GAUGES_NEW = GAUGES_OLD + """            self.hicache_staging_limit_bytes = Gaug
             self.hicache_staging_backing_bytes = Gauge(
                 name="sglang:hicache_staging_backing_bytes",
                 documentation="Unique host backing bytes owned by buffer-mode staging.",
+                labelnames=labels.keys(),
+                multiprocess_mode="mostrecent",
+            )
+            self.hicache_staging_pinned_allocated_bytes = Gauge(
+                name="sglang:hicache_staging_pinned_allocated_bytes",
+                documentation="Actual unique pinned HiCache backing allocated.",
+                labelnames=labels.keys(),
+                multiprocess_mode="mostrecent",
+            )
+            self.hicache_staging_pinned_current_bytes = Gauge(
+                name="sglang:hicache_staging_pinned_current_bytes",
+                documentation="Actual pinned HiCache bytes live right now.",
+                labelnames=labels.keys(),
+                multiprocess_mode="mostrecent",
+            )
+            self.hicache_staging_pinned_peak_bytes = Gauge(
+                name="sglang:hicache_staging_pinned_peak_bytes",
+                documentation="High-water actual pinned HiCache bytes.",
+                labelnames=labels.keys(),
+                multiprocess_mode="mostrecent",
+            )
+            self.hicache_staging_scratch_reserved_bytes = Gauge(
+                name="sglang:hicache_staging_scratch_reserved_bytes",
+                documentation="Bounded pageable I/O scratch reserved for staging.",
+                labelnames=labels.keys(),
+                multiprocess_mode="mostrecent",
+            )
+            self.hicache_staging_scratch_peak_bytes = Gauge(
+                name="sglang:hicache_staging_scratch_peak_bytes",
+                documentation="High-water pageable I/O scratch use.",
                 labelnames=labels.keys(),
                 multiprocess_mode="mostrecent",
             )
@@ -1810,6 +2023,26 @@ LOG_STATS_NEW = LOG_STATS_OLD + """            self._log_gauge(
                 stats.hicache_staging_backing_bytes,
             )
             self._log_gauge(
+                self.hicache_staging_pinned_allocated_bytes,
+                stats.hicache_staging_pinned_allocated_bytes,
+            )
+            self._log_gauge(
+                self.hicache_staging_pinned_current_bytes,
+                stats.hicache_staging_pinned_current_bytes,
+            )
+            self._log_gauge(
+                self.hicache_staging_pinned_peak_bytes,
+                stats.hicache_staging_pinned_peak_bytes,
+            )
+            self._log_gauge(
+                self.hicache_staging_scratch_reserved_bytes,
+                stats.hicache_staging_scratch_reserved_bytes,
+            )
+            self._log_gauge(
+                self.hicache_staging_scratch_peak_bytes,
+                stats.hicache_staging_scratch_peak_bytes,
+            )
+            self._log_gauge(
                 self.hicache_staging_high_water_bytes,
                 stats.hicache_staging_high_water_bytes,
             )
@@ -1843,6 +2076,17 @@ REPORTER_NEW = """        host_total = host_pool.logical_size
             snap = budget.snapshot()
             self.stats.hicache_staging_limit_bytes = snap["limit_bytes"]
             self.stats.hicache_staging_backing_bytes = snap["backing_bytes"]
+            self.stats.hicache_staging_pinned_allocated_bytes = snap[
+                "pinned_allocated_bytes"
+            ]
+            self.stats.hicache_staging_pinned_current_bytes = snap[
+                "pinned_current_bytes"
+            ]
+            self.stats.hicache_staging_pinned_peak_bytes = snap["pinned_peak_bytes"]
+            self.stats.hicache_staging_scratch_reserved_bytes = snap[
+                "scratch_reserved_bytes"
+            ]
+            self.stats.hicache_staging_scratch_peak_bytes = snap["scratch_peak_bytes"]
             self.stats.hicache_staging_high_water_bytes = snap["high_water_bytes"]
             self.stats.hicache_staging_leased_bytes = snap["leased_bytes"]
             self.stats.hicache_staging_windows_write = snap["windows_write"]
@@ -1865,6 +2109,1077 @@ def patch_metrics(root: Path) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# pool_host/base.py: shared rounded sizing, pinned bytes, page segments
+# ---------------------------------------------------------------------------
+BASE_IMPORT_OLD = """from functools import wraps
+from typing import Optional
+"""
+
+BASE_IMPORT_NEW = """from functools import wraps
+from typing import NamedTuple, Optional
+"""
+
+BASE_HELPER_OLD = """_host_memory_budget: ContextVar[Optional[int]] = ContextVar(
+    "hicache_host_memory_budget", default=None
+)
+
+
+@contextmanager
+"""
+
+BASE_HELPER_NEW = '''_host_memory_budget: ContextVar[Optional[int]] = ContextVar(
+    "hicache_host_memory_budget", default=None
+)
+
+
+class HostBacking(NamedTuple):
+    """Rounded host capacity a pool with this configuration pins."""
+
+    size: int
+    page_num: int
+    size_per_token: int
+    nbytes: int
+
+
+def resolve_host_capacity(
+    size_per_token: int,
+    host_to_device_ratio: float,
+    host_size: int,
+    device_size: int,
+    page_size: int,
+) -> tuple[int, int]:
+    """Rounded ``(size, page_num)`` a host pool with this capacity allocates.
+
+    Shared by ``HostKVCache.__init__`` and the trial pre-pin backing plan so
+    the budget reserves exactly the bytes the pool will pin, including the
+    extra page upstream rounding always adds.
+    """
+    if host_size > 0:
+        size = sync_fixed_hicache_size(
+            int(host_size * 1e9 // size_per_token), host_size
+        )
+    else:
+        size = int(device_size * host_to_device_ratio)
+    page_num = size // page_size + 1
+    return page_num * page_size, page_num
+
+
+@contextmanager
+'''
+
+BASE_INIT_OLD = """        self.dtype = device_pool.store_dtype
+        self.size_per_token = self.get_size_per_token()
+        if host_size > 0:
+            self.size = sync_fixed_hicache_size(
+                int(host_size * 1e9 // self.size_per_token), host_size
+            )
+        else:
+            self.size = int(device_pool.size * host_to_device_ratio)
+        # Align up the host memory pool size to the page size
+        self.page_num = self.size // self.page_size + 1
+        self.size = self.page_num * self.page_size
+"""
+
+BASE_INIT_NEW = """        self.dtype = device_pool.store_dtype
+        self.size_per_token = self.get_size_per_token()
+        # Trial patch 67: one sizing helper shared with the pre-pin backing
+        # plan, so the budget reserves the exact rounded allocation.
+        self.size, self.page_num = resolve_host_capacity(
+            self.size_per_token,
+            host_to_device_ratio,
+            host_size,
+            device_pool.size,
+            self.page_size,
+        )
+"""
+
+BASE_METHODS_OLD = """    @abc.abstractmethod
+    def get_dummy_flat_data_page(self) -> torch.Tensor:
+"""
+
+BASE_METHODS_NEW = '''    def pinned_backing_bytes(self) -> int:
+        """Bytes this pool's pinned host buffers really allocate."""
+        return max(0, int(self.size) * int(self.size_per_token))
+
+    def page_contiguous_segments(
+        self, index
+    ) -> Optional[list[torch.Tensor]]:
+        """Flat contiguous views of one stored page, in file byte order.
+
+        The file backend reads and writes a page through these runs instead
+        of allocating a pinned dummy page per I/O. ``None`` means the page
+        is not a set of contiguous runs in the pool's layout (or an override
+        does not describe it), so the caller uses one bounded pageable
+        scratch page for that I/O.
+        """
+        return None
+
+    def get_pageable_scratch_page(self) -> torch.Tensor:
+        """One pageable page-sized buffer for a fallback file read/write."""
+        return torch.empty(
+            self.page_size * self.size_per_token, dtype=torch.uint8
+        )
+
+    @abc.abstractmethod
+    def get_dummy_flat_data_page(self) -> torch.Tensor:
+'''
+
+BASE_EDITS = [
+    (BASE_IMPORT_OLD, BASE_IMPORT_NEW),
+    (BASE_HELPER_OLD, BASE_HELPER_NEW),
+    (BASE_INIT_OLD, BASE_INIT_NEW),
+    (BASE_METHODS_OLD, BASE_METHODS_NEW),
+]
+
+
+# ---------------------------------------------------------------------------
+# pool_host/mha.py: exact per-(k/v, layer) page runs and the plan size
+# ---------------------------------------------------------------------------
+MHA_IMPORT_OLD = """from sglang.srt.mem_cache.pool_host.base import (
+    _WRITE_BACK_STAGING_PAGE_CHUNK,
+    HostKVCache,
+    host_memory_budget_bytes,
+)
+"""
+
+MHA_IMPORT_NEW = """from sglang.srt.mem_cache.pool_host.base import (
+    _WRITE_BACK_STAGING_PAGE_CHUNK,
+    HostBacking,
+    HostKVCache,
+    host_memory_budget_bytes,
+    resolve_host_capacity,
+)
+"""
+
+MHA_SIZE_OLD = """    def get_size_per_token(self):
+        # One allocator token may hold multiple attention rows.
+        self.head_num = self.device_pool.row_dim // self.device_pool.head_dim
+        self.head_dim = self.device_pool.head_dim
+        self.layer_num = self.target_layer_num + len(self.mtp_draft_device_pools)
+        return self.head_dim * self.head_num * self.layer_num * self.dtype.itemsize * 2
+"""
+
+MHA_SIZE_NEW = '''    def get_size_per_token(self):
+        # One allocator token may hold multiple attention rows.
+        self.head_num = self.device_pool.row_dim // self.device_pool.head_dim
+        self.head_dim = self.device_pool.head_dim
+        self.layer_num = self.target_layer_num + len(self.mtp_draft_device_pools)
+        return self.plan_size_per_token(
+            self.device_pool, self.mtp_draft_device_pools
+        )
+
+    @classmethod
+    def plan_size_per_token(cls, device_pool, mtp_draft_device_pools=()):
+        head_num = device_pool.row_dim // device_pool.head_dim
+        head_dim = device_pool.head_dim
+        layer_num = device_pool.layer_num + len(mtp_draft_device_pools)
+        return (
+            head_dim
+            * head_num
+            * layer_num
+            * device_pool.store_dtype.itemsize
+            * 2
+        )
+
+    @classmethod
+    def plan_host_backing(
+        cls,
+        *,
+        device_pool,
+        host_to_device_ratio,
+        host_size,
+        page_size,
+        mtp_draft_device_pools=(),
+    ) -> HostBacking:
+        size_per_token = cls.plan_size_per_token(
+            device_pool, mtp_draft_device_pools
+        )
+        size, page_num = resolve_host_capacity(
+            size_per_token,
+            host_to_device_ratio,
+            host_size,
+            device_pool.size,
+            page_size,
+        )
+        return HostBacking(
+            size=size,
+            page_num=page_num,
+            size_per_token=size_per_token,
+            nbytes=size * size_per_token,
+        )
+'''
+
+MHA_SEGMENTS_OLD = """    def get_split_heads_page_buffer_meta(
+        self, indices: torch.Tensor, split_factor: int
+    ):
+        \"\"\"
+        get meta data for zero copy of heterogeneous ranks' KVCache
+        \"\"\"
+"""
+
+MHA_SEGMENTS_NEW = '''    def page_contiguous_segments(
+        self, index
+    ) -> Optional[list[torch.Tensor]]:
+        """Per-(k/v, layer) runs in the stored page's byte order.
+
+        The pooled buffer keeps K and V in separate halves and a page may be
+        a strided slice, so one page is not a single run; the file format is
+        the flatten of ``(2, layer_num, page_size, head_num, head_dim)``,
+        i.e. k layer 0..N then v layer 0..N. Reading those runs in place
+        avoids the pinned dummy page the file backend used to allocate.
+        """
+        page = self.page_size
+        index = int(index)
+        if index < 0 or index % page:
+            return None
+        real = index // page
+        sides = (self.k_buffer, self.v_buffer)
+        segments = []
+        for side in sides:
+            if self.layout == "layer_first":
+                # Stored order: (2, layer, page, head, dim).
+                for layer in range(self.layer_num):
+                    segment = side[layer, index : index + page]
+                    if not segment.is_contiguous():
+                        return None
+                    segments.append(segment.flatten())
+            elif self.layout == "page_first":
+                # Stored order: (2, page, layer, head, dim): the token slice
+                # is already the whole contiguous page.
+                segment = side[index : index + page]
+                if not segment.is_contiguous():
+                    return None
+                segments.append(segment.flatten())
+            elif self.layout == "page_first_direct":
+                # Stored order: (2, page_num, layer, page, head, dim).
+                for layer in range(self.layer_num):
+                    segment = side[real, layer]
+                    if not segment.is_contiguous():
+                        return None
+                    segments.append(segment.flatten())
+            else:
+                return None
+        expected = page * self.size_per_token
+        if sum(s.numel() * s.element_size() for s in segments) != expected:
+            # Subclasses with extra per-page payload (e.g. MXFP8 scales) keep
+            # the bounded pageable scratch path.
+            return None
+        return segments
+
+    def get_split_heads_page_buffer_meta(
+        self, indices: torch.Tensor, split_factor: int
+    ):
+        \"\"\"
+        get meta data for zero copy of heterogeneous ranks' KVCache
+        \"\"\"
+'''
+
+MHA_ASYMMETRIC_OLD = '''    K/V direct transfers must be dispatched separately because the direct
+    kernels derive copy sizes from each call's first tensor.
+    """
+
+    def _init_write_back_staging_buffers(self):
+'''
+
+MHA_ASYMMETRIC_NEW = '''    K/V direct transfers must be dispatched separately because the direct
+    kernels derive copy sizes from each call's first tensor.
+    """
+
+    @classmethod
+    def plan_size_per_token(cls, device_pool, mtp_draft_device_pools=()):
+        head_num = device_pool.head_num
+        layer_num = device_pool.layer_num + len(mtp_draft_device_pools)
+        return (
+            (device_pool.head_dim + device_pool.v_head_dim)
+            * head_num
+            * layer_num
+            * device_pool.store_dtype.itemsize
+        )
+
+    def page_contiguous_segments(self, index):
+        # K and V have different strides and the flat page helper is not
+        # defined for this split layout: keep the pageable scratch fallback.
+        return None
+
+    def _init_write_back_staging_buffers(self):
+'''
+
+MHA_EDITS = [
+    (MHA_IMPORT_OLD, MHA_IMPORT_NEW),
+    (MHA_SIZE_OLD, MHA_SIZE_NEW),
+    (MHA_SEGMENTS_OLD, MHA_SEGMENTS_NEW),
+    (MHA_ASYMMETRIC_OLD, MHA_ASYMMETRIC_NEW),
+]
+
+
+# ---------------------------------------------------------------------------
+# pool_host/mha_mxfp8.py: plan size including the interleaved scale payload
+# ---------------------------------------------------------------------------
+MXFP8_PLAN_OLD = """    def get_size_per_token(self):
+        payload = super().get_size_per_token()
+        scales = (self.k_sf_page_bytes + self.v_sf_page_bytes) // self.page_size
+        return payload + scales * self.layer_num
+"""
+
+MXFP8_PLAN_NEW = '''    def get_size_per_token(self):
+        payload = super().get_size_per_token()
+        scales = (self.k_sf_page_bytes + self.v_sf_page_bytes) // self.page_size
+        return payload + scales * self.layer_num
+
+    @classmethod
+    def plan_size_per_token(cls, device_pool, mtp_draft_device_pools=()):
+        payload = super().plan_size_per_token(
+            device_pool, mtp_draft_device_pools
+        )
+        scales = (
+            device_pool.k_scale_buffer[0][0].numel()
+            + device_pool.v_scale_buffer[0][0].numel()
+        ) // device_pool.page_size
+        layer_num = device_pool.layer_num + len(mtp_draft_device_pools)
+        return payload + scales * layer_num
+'''
+
+
+# ---------------------------------------------------------------------------
+# pool_host/mamba.py: plan size, rounded capacity and page runs
+# ---------------------------------------------------------------------------
+MAMBA_IMPORT_OLD = """from sglang.srt.mem_cache.pool_host.base import (
+    HostKVCache,
+    host_memory_budget_bytes,
+    sync_fixed_hicache_size,
+    synchronized,
+)
+"""
+
+MAMBA_IMPORT_NEW = """from sglang.srt.mem_cache.pool_host.base import (
+    HostBacking,
+    HostKVCache,
+    host_memory_budget_bytes,
+    resolve_host_capacity,
+    sync_fixed_hicache_size,
+    synchronized,
+)
+"""
+
+MAMBA_INIT_OLD = """        self.size_per_token = self.get_size_per_token()
+
+        if host_size > 0:
+            self.size = sync_fixed_hicache_size(
+                int(host_size * 1e9 // self.size_per_token), host_size
+            )
+        else:
+            self.size = int(device_pool.size * host_to_device_ratio)
+
+        self.page_num = self.size // self.page_size + 1
+        self.size = self.page_num * self.page_size
+"""
+
+MAMBA_INIT_NEW = """        self.size_per_token = self.get_size_per_token()
+        self.size, self.page_num = resolve_host_capacity(
+            self.size_per_token,
+            host_to_device_ratio,
+            host_size,
+            device_pool.size,
+            self.page_size,
+        )
+"""
+
+MAMBA_SIZE_OLD = """    def get_size_per_token(self):
+        conv_total_size = sum(
+            conv_elem_size * self.conv_dtype.itemsize
+            for conv_elem_size in self.conv_state_elem_sizes
+        )
+        temporal_size = self.temporal_state_elem_size * self.temporal_dtype.itemsize
+        # Side-state rows are per-slot, not per-layer: each entry is already a
+        # single layer's view, so its own row size is added once.
+        side_size = sum(
+            state[0].numel() * state.element_size()
+            for state in self.slot_state_device_tensors
+        )
+        return (conv_total_size + temporal_size) * self.num_mamba_layers + side_size
+
+    def get_ksize_per_token(self):
+        return self.get_size_per_token()
+"""
+
+MAMBA_SIZE_NEW = '''    def get_size_per_token(self):
+        return self.plan_size_per_token(
+            self.device_pool, self.slot_state_device_tensors
+        )
+
+    @classmethod
+    def plan_size_per_token(cls, device_pool, slot_state_device_tensors=None):
+        conv_state_elem_sizes = [
+            int(np.prod(conv_state.shape[2:]))
+            for conv_state in device_pool.mamba_cache.conv
+        ]
+        temporal_state_elem_size = int(
+            np.prod(device_pool.mamba_cache.temporal.shape[2:])
+        )
+        conv_dtype = device_pool.mamba_cache.conv[0].dtype
+        temporal_dtype = device_pool.mamba_cache.temporal.dtype
+        if slot_state_device_tensors is None:
+            slot_state_device_tensors = [
+                state
+                for sibling in device_pool._slot_siblings
+                for _, state, _, _ in sibling.iter_transfer_state_entries()
+            ]
+        conv_total_size = sum(
+            conv_elem_size * conv_dtype.itemsize
+            for conv_elem_size in conv_state_elem_sizes
+        )
+        temporal_size = temporal_state_elem_size * temporal_dtype.itemsize
+        side_size = sum(
+            state[0].numel() * state.element_size()
+            for state in slot_state_device_tensors
+        )
+        return (
+            (conv_total_size + temporal_size) * device_pool.num_mamba_layers
+            + side_size
+        )
+
+    @classmethod
+    def plan_host_backing(
+        cls, *, device_pool, host_to_device_ratio, host_size
+    ) -> HostBacking:
+        size_per_token = cls.plan_size_per_token(device_pool)
+        size, page_num = resolve_host_capacity(
+            size_per_token, host_to_device_ratio, host_size, device_pool.size, 1
+        )
+        return HostBacking(
+            size=size,
+            page_num=page_num,
+            size_per_token=size_per_token,
+            nbytes=size * size_per_token,
+        )
+
+    def get_ksize_per_token(self):
+        return self.get_size_per_token()
+
+    def page_contiguous_segments(
+        self, index
+    ) -> Optional[list[torch.Tensor]]:
+        """Per-buffer runs of one Mamba state page, in stored byte order."""
+        index = int(index)
+        page = self.page_size
+        segments = []
+        if self.layout in ("page_first", "page_first_direct"):
+            for segment in self._iter_page_tensors(index):
+                if not segment.is_contiguous():
+                    return None
+                segments.append(segment.flatten())
+        elif self.layout == "layer_first":
+            # get_data_page concatenates (layer, page) runs per buffer, then
+            # the per-slot side-state rows.
+            for buffer in (self.temporal_buffer, *self.conv_buffer):
+                for layer in range(self.num_mamba_layers):
+                    segment = buffer[layer, index : index + page]
+                    if not segment.is_contiguous():
+                        return None
+                    segments.append(segment.flatten())
+            for state_buf in self.slot_state_buffers:
+                segment = state_buf[index : index + page]
+                if not segment.is_contiguous():
+                    return None
+                segments.append(segment.flatten())
+        else:
+            return None
+        expected = page * self.size_per_token
+        if sum(s.numel() * s.element_size() for s in segments) != expected:
+            return None
+        return segments
+'''
+
+MAMBA_EDITS = [
+    (MAMBA_IMPORT_OLD, MAMBA_IMPORT_NEW),
+    (MAMBA_INIT_OLD, MAMBA_INIT_NEW),
+    (MAMBA_SIZE_OLD, MAMBA_SIZE_NEW),
+]
+
+
+# ---------------------------------------------------------------------------
+# memory_pool_host.py: page-pool runs and exact pinned bytes
+# ---------------------------------------------------------------------------
+PAGED_POOL_OLD = """    def get_data_page(self, index, flat=True):
+        index = int(index) // self.slot_page_size
+        if self.layout == "layer_first":
+            data_page = torch.stack(
+                [self.kv_buffer[i][index] for i in range(self.layer_num)]
+            )
+"""
+
+
+PAGED_POOL_NEW = '''    def pinned_backing_bytes(self) -> int:
+        """Pinned bytes of the page rows this pool really allocates."""
+        return max(
+            0,
+            int(self.layer_num)
+            * int(self.num_host_pages)
+            * int(self.item_bytes),
+        )
+
+    def page_contiguous_segments(
+        self, index
+    ) -> Optional[list[torch.Tensor]]:
+        """Per-layer page rows in stored byte order, or None."""
+        page = int(index) // self.slot_page_size
+        if self.layout == "layer_first":
+            rows = [self.kv_buffer[layer][page] for layer in range(self.layer_num)]
+        elif self.layout in ("page_first", "page_first_direct"):
+            rows = [self.kv_buffer[page]]
+        else:
+            return None
+        segments = []
+        for row in rows:
+            if not row.is_contiguous():
+                return None
+            segments.append(row.flatten())
+        if (
+            sum(s.numel() * s.element_size() for s in segments)
+            != self.layer_num * self.item_bytes
+        ):
+            return None
+        return segments
+
+    def get_data_page(self, index, flat=True):
+        index = int(index) // self.slot_page_size
+        if self.layout == "layer_first":
+            data_page = torch.stack(
+                [self.kv_buffer[i][index] for i in range(self.layer_num)]
+            )
+'''
+
+
+# ---------------------------------------------------------------------------
+# pool_host/qsa.py: plan the indexer backing from the anchor page count
+# ---------------------------------------------------------------------------
+QSA_IMPORT_OLD = """from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+"""
+
+QSA_IMPORT_NEW = """from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+from sglang.srt.mem_cache.pool_host.base import HostBacking
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+"""
+
+QSA_INIT_OLD = """        page_size = anchor_host.page_size
+        ratio = device_pool.qsa_compress_ratio
+        if page_size % ratio:
+            raise ValueError(
+                "QSA HiCache pages must be divisible by the compress ratio"
+            )
+        self.device_pool = device_pool
+        pools = (device_pool, *mtp_draft_device_pools)
+        buffers = [b for pool in pools for b in pool.qsa_compressed_k_buffer_pool]
+        if not buffers:
+            raise ValueError("QSA HiCache requires at least one local indexer layer")
+        item_bytes = buffers[0][0].nbytes * (page_size // ratio)
+        if any(
+            pool.qsa_compress_ratio != ratio
+            or any(
+                b[0].nbytes * (page_size // ratio) != item_bytes
+                for b in pool.qsa_compressed_k_buffer_pool
+            )
+            for pool in pools
+        ):
+            raise ValueError("Packed QSA indexer pools must share the same page shape")
+"""
+
+QSA_INIT_NEW = """        page_size = anchor_host.page_size
+        self.device_pool = device_pool
+        buffers, item_bytes = self._page_shape(
+            device_pool, page_size, mtp_draft_device_pools
+        )
+"""
+
+QSA_METHODS_OLD = """    def get_size_per_token(self):
+        return self.layer_num * self.item_bytes // self.slot_page_size
+"""
+
+QSA_METHODS_NEW = '''    @staticmethod
+    def _page_shape(device_pool, page_size, mtp_draft_device_pools=()):
+        ratio = device_pool.qsa_compress_ratio
+        if page_size % ratio:
+            raise ValueError(
+                "QSA HiCache pages must be divisible by the compress ratio"
+            )
+        pools = (device_pool, *mtp_draft_device_pools)
+        buffers = [b for pool in pools for b in pool.qsa_compressed_k_buffer_pool]
+        if not buffers:
+            raise ValueError("QSA HiCache requires at least one local indexer layer")
+        item_bytes = buffers[0][0].nbytes * (page_size // ratio)
+        if any(
+            pool.qsa_compress_ratio != ratio
+            or any(
+                b[0].nbytes * (page_size // ratio) != item_bytes
+                for b in pool.qsa_compressed_k_buffer_pool
+            )
+            for pool in pools
+        ):
+            raise ValueError("Packed QSA indexer pools must share the same page shape")
+        return buffers, item_bytes
+
+    @classmethod
+    def plan_host_backing(
+        cls,
+        *,
+        device_pool,
+        anchor_page_num,
+        page_size,
+        mtp_draft_device_pools=(),
+    ) -> HostBacking:
+        buffers, item_bytes = cls._page_shape(
+            device_pool, page_size, mtp_draft_device_pools
+        )
+        size = int(anchor_page_num) * int(page_size)
+        nbytes = len(buffers) * int(anchor_page_num) * int(item_bytes)
+        return HostBacking(
+            size=size,
+            page_num=int(anchor_page_num),
+            size_per_token=nbytes // max(1, size),
+            nbytes=nbytes,
+        )
+
+    def get_size_per_token(self):
+        return self.layer_num * self.item_bytes // self.slot_page_size
+'''
+
+
+def patch_host_pools(root: Path) -> None:
+    src = root / "python/sglang/srt/mem_cache"
+    patch_file(src / "pool_host/base.py", *BASE_EDITS)
+    patch_file(src / "pool_host/mha.py", *MHA_EDITS)
+    patch_file(src / "pool_host/mha_mxfp8.py", (MXFP8_PLAN_OLD, MXFP8_PLAN_NEW))
+    patch_file(src / "pool_host/mamba.py", *MAMBA_EDITS)
+    patch_file(src / "memory_pool_host.py", (PAGED_POOL_OLD, PAGED_POOL_NEW))
+    patch_file(
+        src / "pool_host/qsa.py",
+        (QSA_IMPORT_OLD, QSA_IMPORT_NEW),
+        (QSA_INIT_OLD, QSA_INIT_NEW),
+        (QSA_METHODS_OLD, QSA_METHODS_NEW),
+    )
+
+
+# ---------------------------------------------------------------------------
+# hicache_storage.py: direct segment I/O, no pinned dummy pages
+# ---------------------------------------------------------------------------
+READ_PAGE_OLD = '''    def _read_page(self, pool_name: str, key: str, host_pool, page_offset: int) -> bool:
+        """Read one page from storage into host_pool at page_offset."""
+        storage_key = self._log_key(pool_name, key)
+        data_page = self.get(storage_key, host_pool.get_dummy_flat_data_page())
+        if data_page is None:
+            return False
+        host_pool.set_from_flat_data_page(page_offset, data_page)
+        return True
+
+    def _write_page(
+        self, pool_name: str, key: str, host_pool, page_offset: int
+    ) -> bool:
+        """Write one page from host_pool at page_offset to storage as raw bytes."""
+        storage_key = self._log_key(pool_name, key)
+        data_page = host_pool.get_data_page(page_offset, flat=True)
+        return self.set(storage_key, data_page)
+'''
+
+READ_PAGE_NEW = '''    def _note_scratch(self, delta: int) -> None:
+        budget = getattr(self, "staging_budget", None)
+        if budget is not None:
+            budget.note_scratch_live(delta)
+
+    def _read_into_segments(self, storage_key: str, segments) -> bool:
+        """Read the stored page bytes straight into the pool's page runs."""
+        suffixed = self._get_suffixed_key(storage_key)
+        tensor_path = os.path.join(self.file_path, f"{suffixed}.bin")
+        total = sum(int(segment.numel() * segment.element_size()) for segment in segments)
+        try:
+            with open(tensor_path, "rb", buffering=0) as f:
+                if os.fstat(f.fileno()).st_size != total:
+                    # Check the whole page before touching the pool: a torn
+                    # file must not leave a half-written staging page behind.
+                    raise IOError(f"Size mismatch for {suffixed}")
+                for segment in segments:
+                    buf = memoryview(
+                        segment.view(torch.uint8).contiguous().numpy()
+                    )
+                    if f.readinto(buf) != buf.nbytes:
+                        raise IOError(f"Short read for {suffixed}")
+            self._evictor.touch(suffixed, tensor_path)
+            if self.metadata_cache is not None:
+                self.metadata_cache.add(suffixed)
+            return True
+        except FileNotFoundError:
+            if self.metadata_cache is not None:
+                self.metadata_cache.remove(suffixed)
+            logger.warning(f"Failed to fetch {storage_key} from HiCacheFile storage.")
+            return False
+        except OSError as exc:
+            logger.warning(
+                f"Failed to fetch {storage_key} from HiCacheFile storage: {exc}"
+            )
+            return False
+
+    def _write_segments(self, storage_key: str, segments) -> bool:
+        """Write the stored page bytes from the pool's page runs."""
+        suffixed = self._get_suffixed_key(storage_key)
+        tensor_path = os.path.join(self.file_path, f"{suffixed}.bin")
+        if self.exists(storage_key):
+            self._evictor.touch(suffixed, tensor_path)
+            return True
+        total = sum(int(s.numel() * s.element_size()) for s in segments)
+        tmp_path = None
+        reserved = False
+        try:
+            if not self._evictor.reserve(suffixed, total, key=storage_key):
+                return False
+            reserved = True
+            tmp_path = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
+            with open(tmp_path, "wb", buffering=0) as f:
+                for segment in segments:
+                    f.write(
+                        memoryview(
+                            segment.view(torch.uint8).contiguous().numpy()
+                        )
+                    )
+            os.replace(tmp_path, tensor_path)
+            self._evictor.commit(suffixed)
+            if self.metadata_cache is not None:
+                self.metadata_cache.add(suffixed)
+            return True
+        except Exception as e:
+            logger.error(f"Failed to save tensor {storage_key}: {e}")
+            if reserved:
+                self._evictor.abort(suffixed)
+            if tmp_path is not None:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if self.metadata_cache is not None:
+                self.metadata_cache.remove(suffixed)
+            return False
+
+    def _read_page(self, pool_name: str, key: str, host_pool, page_offset: int) -> bool:
+        """Read one page from storage into host_pool at page_offset."""
+        storage_key = self._log_key(pool_name, key)
+        segments_of = getattr(host_pool, "page_contiguous_segments", None)
+        segments = segments_of(page_offset) if segments_of is not None else None
+        if segments is not None:
+            return self._read_into_segments(storage_key, segments)
+        scratch_of = getattr(host_pool, "get_pageable_scratch_page", None)
+        target = (
+            scratch_of()
+            if scratch_of is not None
+            else host_pool.get_dummy_flat_data_page()
+        )
+        page_bytes = int(target.numel() * target.element_size())
+        self._note_scratch(page_bytes)
+        try:
+            data_page = self.get(storage_key, target)
+        except OSError as exc:
+            logger.warning(
+                f"Failed to fetch {storage_key} from HiCacheFile storage: {exc}"
+            )
+            return False
+        finally:
+            self._note_scratch(-page_bytes)
+        if data_page is None:
+            return False
+        host_pool.set_from_flat_data_page(page_offset, data_page)
+        return True
+
+    def _write_page(
+        self, pool_name: str, key: str, host_pool, page_offset: int
+    ) -> bool:
+        """Write one page from host_pool at page_offset to storage as raw bytes."""
+        storage_key = self._log_key(pool_name, key)
+        segments_of = getattr(host_pool, "page_contiguous_segments", None)
+        segments = segments_of(page_offset) if segments_of is not None else None
+        if segments is not None:
+            return self._write_segments(storage_key, segments)
+        data_page = host_pool.get_data_page(page_offset, flat=True)
+        return self.set(storage_key, data_page)
+
+    def batch_get_segments(
+        self,
+        keys: List[str],
+        segments_per_key: List[Any],
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> List[bool]:
+        """Read KV pages straight into caller-provided page runs."""
+        results: List[bool] = []
+        for key, segments in zip(keys, segments_per_key or [None] * len(keys)):
+            if segments is None:
+                results.append(False)
+                continue
+            results.append(self._read_into_segments(key, segments))
+        return results
+'''
+
+
+def patch_storage(root: Path) -> None:
+    patch_file(
+        root / "python/sglang/srt/mem_cache/hicache_storage.py",
+        (READ_PAGE_OLD, READ_PAGE_NEW),
+    )
+
+
+# ---------------------------------------------------------------------------
+# managers/cache_controller.py: generic page get without pinned dummies
+# ---------------------------------------------------------------------------
+GENERIC_GET_OLD = '''    # todo: deprecate
+    def _generic_page_get(
+        self, operation, hash_values, host_indices, extra_info=None
+    ) -> int:
+        dummy_page_dst = [
+            self.storage_host_pool.get_dummy_flat_data_page() for _ in hash_values
+        ]
+        page_data = self.storage_backend.batch_get(hash_values, dummy_page_dst)
+        if page_data is None:
+            return 0
+        count = 0
+        for i in range(len(hash_values)):
+            if page_data[i] is None:
+                logger.warning(
+                    f"Prefetch operation {operation.request_id} failed to retrieve page {hash_values[i]}."
+                )
+                break
+            if operation.is_terminated():
+                break
+            self.storage_host_pool.set_from_flat_data_page(
+                host_indices[i * self.page_size],
+                page_data[i],
+            )
+            count += 1
+        return count
+'''
+
+GENERIC_GET_NEW = '''    # todo: deprecate
+    def _generic_page_get(
+        self, operation, hash_values, host_indices, extra_info=None
+    ) -> int:
+        segments_of = getattr(
+            self.storage_host_pool, "page_contiguous_segments", None
+        )
+        if segments_of is None:
+            return self._generic_page_get_dummy(
+                operation, hash_values, host_indices
+            )
+        read_segments = getattr(self.storage_backend, "batch_get_segments", None)
+        count = 0
+        for i in range(len(hash_values)):
+            if operation.is_terminated():
+                break
+            index = int(host_indices[i * self.page_size].item())
+            segments = segments_of(index)
+            if read_segments is not None and segments is not None:
+                # File backend: bytes go straight into the staging page.
+                ok = bool(
+                    read_segments([hash_values[i]], [segments], extra_info)[0]
+                )
+            else:
+                # One bounded pageable scratch page, never a pinned dummy.
+                scratch = self.storage_host_pool.get_pageable_scratch_page()
+                page_bytes = int(scratch.numel() * scratch.element_size())
+                budget = getattr(self, "staging_budget", None)
+                if budget is not None:
+                    budget.note_scratch_live(page_bytes)
+                try:
+                    page_data = self.storage_backend.batch_get(
+                        [hash_values[i]], [scratch]
+                    )
+                finally:
+                    if budget is not None:
+                        budget.note_scratch_live(-page_bytes)
+                page = page_data[0] if page_data else None
+                if page is not None:
+                    self.storage_host_pool.set_from_flat_data_page(index, page)
+                ok = page is not None
+            if not ok:
+                logger.warning(
+                    f"Prefetch operation {operation.request_id} failed to retrieve page {hash_values[i]}."
+                )
+                break
+            count += 1
+        return count
+
+    def _generic_page_get_dummy(
+        self, operation, hash_values, host_indices, extra_info=None
+    ) -> int:
+        dummy_page_dst = [
+            self.storage_host_pool.get_dummy_flat_data_page() for _ in hash_values
+        ]
+        page_data = self.storage_backend.batch_get(hash_values, dummy_page_dst)
+        if page_data is None:
+            return 0
+        count = 0
+        for i in range(len(hash_values)):
+            if page_data[i] is None:
+                logger.warning(
+                    f"Prefetch operation {operation.request_id} failed to retrieve page {hash_values[i]}."
+                )
+                break
+            if operation.is_terminated():
+                break
+            self.storage_host_pool.set_from_flat_data_page(
+                host_indices[i * self.page_size],
+                page_data[i],
+            )
+            count += 1
+        return count
+'''
+
+
+def patch_cache_controller(root: Path) -> None:
+    patch_file(
+        root / "python/sglang/srt/managers/cache_controller.py",
+        (GENERIC_GET_OLD, GENERIC_GET_NEW),
+    )
+
+
+# ---------------------------------------------------------------------------
+# hybrid_pool_assembler.py: pre-pin backing plan for the audited stack
+# ---------------------------------------------------------------------------
+STRATEGY_OLD = """class StackStrategy:
+    def matches(self, kvcache: Any, components: set[ComponentType]) -> bool:
+        raise NotImplementedError
+"""
+
+STRATEGY_NEW = '''class StackStrategy:
+    def matches(self, kvcache: Any, components: set[ComponentType]) -> bool:
+        raise NotImplementedError
+
+    def plan_buffer_backing(self, *, kvcache: Any, params: Any):
+        """Rounded pinned backing for a buffer-only stack, before any pin.
+
+        Return a ``BufferBackingPlan`` when this strategy can resolve its
+        host pools from the device pools and memory configuration alone;
+        ``None`` keeps the post-pin registration only.
+        """
+        return None
+'''
+
+MAMBA_PLAN_OLD = """class _MambaStrategy(StackStrategy):
+    def matches(self, kvcache, components):
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+        return isinstance(kvcache, HybridLinearKVPool) and components == {
+            ComponentType.FULL,
+            ComponentType.MAMBA,
+        }
+"""
+
+MAMBA_PLAN_NEW = '''class _MambaStrategy(StackStrategy):
+    def matches(self, kvcache, components):
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+        return isinstance(kvcache, HybridLinearKVPool) and components == {
+            ComponentType.FULL,
+            ComponentType.MAMBA,
+        }
+
+    def plan_buffer_backing(self, *, kvcache, params):
+        """Mirror build_hybrid_mamba_stack's host sizing without allocating."""
+        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferBackingPlan
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+        from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+        from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+        from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
+        qsa_pool = kvcache if isinstance(kvcache, QSATokenToKVPool) else None
+        if getattr(kvcache, "use_mla", False):
+            # The MLA host pool has its own override-dim/DCP sizing; leave it
+            # to the post-pin registration (and its cap check).
+            return None
+        kv_pool = kvcache.full_kv_pool
+        mamba_pool = params.req_to_token_pool.mamba_pool
+        qsa_draft_pools = params.mtp_draft_device_pools if qsa_pool is not None else ()
+        mtp_draft_device_pools = tuple(
+            pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
+            for pool in params.mtp_draft_device_pools
+        )
+        kv_host_size, mamba_host_size = None, 0
+        if get_memory().hicache_size > 0:
+            kv_host_size, mamba_host_size = _split_hicache_size(
+                get_memory().hicache_size, (kv_pool, mamba_pool)
+            )
+        if qsa_pool is not None and kv_host_size is not None:
+            kv_bytes = sum(kv_pool.get_kv_size_bytes())
+            index_bytes = sum(
+                b.nbytes
+                for pool in (qsa_pool, *qsa_draft_pools)
+                for b in pool.qsa_compressed_k_buffer_pool
+            )
+            kv_host_size *= kv_bytes / (kv_bytes + index_bytes)
+        kv_host_cls = get_mha_host_pool_cls(kv_pool)
+        kv_backing = kv_host_cls.plan_host_backing(
+            device_pool=kv_pool,
+            host_to_device_ratio=get_memory().hicache_ratio,
+            host_size=0 if kv_host_size is None else kv_host_size,
+            page_size=params.page_size,
+            mtp_draft_device_pools=mtp_draft_device_pools,
+        )
+        mamba_backing = MambaPoolHost.plan_host_backing(
+            device_pool=mamba_pool,
+            host_to_device_ratio=get_memory().hicache_ratio,
+            host_size=mamba_host_size,
+        )
+        pools = [
+            (PoolName.KV, kv_backing.nbytes),
+            (PoolName.MAMBA, mamba_backing.nbytes),
+        ]
+        if qsa_pool is not None:
+            indexer_backing = QSAIndexerPoolHost.plan_host_backing(
+                device_pool=qsa_pool,
+                anchor_page_num=kv_backing.page_num,
+                page_size=params.page_size,
+                mtp_draft_device_pools=qsa_draft_pools,
+            )
+            pools.append((PoolName.INDEXER, indexer_backing.nbytes))
+        return BufferBackingPlan(
+            pools=pools,
+            kv_page_bytes=int(params.page_size) * kv_backing.size_per_token,
+        )
+'''
+
+ATTACH_OLD = """    try:
+        kvcache = params.token_to_kv_pool_allocator.get_kvcache()
+        components = set(cache.components.keys())
+        strategy = _select_strategy(kvcache, components)
+        result = strategy.build(
+"""
+
+ATTACH_NEW = """    try:
+        kvcache = params.token_to_kv_pool_allocator.get_kvcache()
+        components = set(cache.components.keys())
+        strategy = _select_strategy(kvcache, components)
+        if get_memory().hicache_host_memory_mode == "buffer_only":
+            from sglang.srt.mem_cache.buffer_mode.pipeline import (
+                BufferStagingBudget,
+                _staging_budget_limit_bytes,
+            )
+
+            plan = strategy.plan_buffer_backing(kvcache=kvcache, params=params)
+            if plan is not None:
+                # Reserve the rounded backing before the first host pool pins
+                # memory: an over-budget configuration raises here, not after
+                # several pools are already pinned.
+                cache._trial_staging_budget = BufferStagingBudget.from_plan(
+                    plan, _staging_budget_limit_bytes()
+                )
+        result = strategy.build(
+"""
+
+
+def patch_assembler(root: Path) -> None:
+    patch_file(
+        root / "python/sglang/srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py",
+        (STRATEGY_OLD, STRATEGY_NEW),
+        (MAMBA_PLAN_OLD, MAMBA_PLAN_NEW),
+        (ATTACH_OLD, ATTACH_NEW),
+    )
+
+
 def patch_trial(root: Path) -> None:
     patch_file(
         root / "python/sglang/srt/mem_cache/buffer_mode/pipeline.py",
@@ -1872,6 +3187,10 @@ def patch_trial(root: Path) -> None:
     )
     patch_cache(root)
     patch_metrics(root)
+    patch_host_pools(root)
+    patch_storage(root)
+    patch_cache_controller(root)
+    patch_assembler(root)
 
 
 def main() -> int:

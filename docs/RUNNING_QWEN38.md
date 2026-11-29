@@ -145,7 +145,7 @@ part of the rollback.
 | [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
 | [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
 | [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (124 checks). |
-| [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (one aggregate staging budget with a high-water readback, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a multi-window restore fetches, loads and frees one page-aligned window at a time and publishes/credits only at the final copy. A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero. Readback: `sglang:hicache_staging_{limit,backing,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (100 checks). |
+| [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (pinned backing resolved and reserved before the first pin, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation`, `page_contiguous_segments`/`batch_get_segments`/`plan_buffer_backing` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a multi-window restore fetches, loads and frees one page-aligned window at a time and publishes/credits only at the final copy. Rounded backing for every pool is resolved from the device pools and reserved before the first host pool pins, so an over-budget stack is refused with nothing allocated; registration then verifies the actual pinned bytes. File pages are read/written through the hosts' contiguous page runs or one bounded pageable scratch page, so no pinned dummy pages remain outside the ledger. A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero. Readback: `sglang:hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (159 checks). |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
@@ -233,11 +233,34 @@ Spans larger than the buffer arena stream instead of dropping: a write intent
 is split into page-aligned batches with one D2H, storage write and staging
 free per batch (beliefs published per batch, recurrent/side state with the
 final batch), and a restore fetches, loads and frees one page-aligned window
-at a time before one insert and one credit at the final copy. One aggregate
-budget covers every unique host backing, including idle pools and the
-recurrent slot; over-budget allocations are refused and the high-water mark is
-readable from `sglang:hicache_staging_high_water_bytes`
-(`SGLANG_HICACHE_STAGING_BUDGET_BYTES`, 0 = no cap). A missing component,
+at a time before one insert and one credit at the final copy.
+
+The budget now resolves every host pool's rounded capacity from the device
+pools and memory configuration and reserves it *before* the first pool pins,
+so an over-budget stack is refused with nothing allocated; registration then
+verifies that each pool pinned exactly the planned bytes. The readback keeps
+the actual unique pinned backing apart from the staging leases:
+`sglang:hicache_staging_pinned_allocated_bytes`, `..._pinned_current_bytes`
+and `..._pinned_peak_bytes` are the registered backing (every audited pool,
+idle or active, KV/recurrent/indexer), `..._scratch_reserved_bytes` and
+`..._scratch_peak_bytes` are the bounded pageable I/O scratch, and
+`..._high_water_bytes` is the **lease** high-water, not the pinned figure
+(`SGLANG_HICACHE_STAGING_BUDGET_BYTES`, 0 = no cap). File pages are read and
+written through each host pool's contiguous page runs, so the pinned dummy
+pages the file backend used to allocate outside the ledger are gone. For the
+M2/M3 live trials the cap is the hard
+`SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912` (512 MiB), not a per-run
+tuning knob.
+
+Sizing note: an explicit `--hicache-ratio` with `--hicache-size 0` can give
+sub-GB staging without shrinking the device KV pool; e.g. 0.003 of a
+524,288-token device pool rounds up to about 25 KV/QSA pages plus the
+recurrent share the split assigns. Treat that as an estimate, not a measured
+value or a required setting: check the actual per-pool capacity, repeated
+read/write contention and the 10 GiB host reserve before a live
+qualification.
+
+A missing component,
 partial I/O or cancellation drains every window, lease and request slot before
 anything is reused, publishes nothing and credits zero.
 

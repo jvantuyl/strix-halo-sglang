@@ -1075,6 +1075,7 @@ def test_stats_readback() -> None:
         limit_bytes=4096, kv_page_bytes=PAGE_BYTES
     )
     budget.register(PoolName.KV, base.FakeHostPool(PAGE_SIZE, 4, 4))
+    budget.register_scratch("indexer", PAGE_BYTES)
     budget.lease(PAGE_BYTES, "write")
     budget.windows_write = 3
     stats = types.SimpleNamespace()
@@ -1095,6 +1096,11 @@ def test_stats_readback() -> None:
         "stats carry the budget snapshot",
         stats.hicache_staging_limit_bytes == 4096
         and stats.hicache_staging_backing_bytes == budget.backing_bytes
+        and stats.hicache_staging_pinned_allocated_bytes == budget.backing_bytes
+        and stats.hicache_staging_pinned_current_bytes == budget.backing_bytes
+        and stats.hicache_staging_pinned_peak_bytes == budget.backing_bytes
+        and stats.hicache_staging_scratch_reserved_bytes == PAGE_BYTES
+        and stats.hicache_staging_scratch_peak_bytes == 0
         and stats.hicache_staging_high_water_bytes == PAGE_BYTES
         and stats.hicache_staging_leased_bytes == PAGE_BYTES
         and stats.hicache_staging_windows_write == 3
@@ -1124,6 +1130,11 @@ def test_stats_readback() -> None:
         "hicache_staging_backing_bytes",
         "hicache_staging_high_water_bytes",
         "hicache_staging_leased_bytes",
+        "hicache_staging_pinned_allocated_bytes",
+        "hicache_staging_pinned_current_bytes",
+        "hicache_staging_pinned_peak_bytes",
+        "hicache_staging_scratch_reserved_bytes",
+        "hicache_staging_scratch_peak_bytes",
         "hicache_staging_windows_write",
         "hicache_staging_windows_read",
         "hicache_staging_refusals",
@@ -1133,6 +1144,821 @@ def test_stats_readback() -> None:
             f"self.{gauge} = Gauge(" in (
                 base.ROOT / "srt/observability/metrics_collector.py"
             ).read_text(),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pre-pin reservation and the dummy-free file read path
+# ---------------------------------------------------------------------------
+
+
+def load_class_methods(path, class_name, names, extra=None):
+    """AST-load selected methods of a class from the patched tree."""
+    import ast
+
+    tree = ast.parse(Path(path).read_text())
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
+    picked = [node for node in cls.body if getattr(node, "name", None) in names]
+    assert {node.name for node in picked} == set(names), (path, class_name)
+    module = ast.Module(
+        body=ast.parse("from __future__ import annotations").body + picked,
+        type_ignores=[],
+    )
+    import ast as _ast
+
+    _ast.fix_missing_locations(module)
+    env = {
+        "__name__": class_name,
+        "torch": torch,
+        "np": __import__("numpy"),
+        "Optional": Optional,
+        "NamedTuple": NamedTuple,
+        **(extra or {}),
+    }
+    exec(compile(module, str(path), "exec"), env)
+    return type(class_name, (), {name: env[name] for name in names})
+
+
+def load_module_defs(path, names, extra=None):
+    import ast
+
+    tree = ast.parse(Path(path).read_text())
+    picked = [node for node in tree.body if getattr(node, "name", None) in names]
+    assert {node.name for node in picked} == set(names), (path, names)
+    module = ast.Module(
+        body=ast.parse("from __future__ import annotations").body + picked,
+        type_ignores=[],
+    )
+    import ast as _ast
+
+    _ast.fix_missing_locations(module)
+    env = {
+        "__name__": "defs_under_test",
+        "torch": torch,
+        "np": __import__("numpy"),
+        "Optional": Optional,
+        "NamedTuple": NamedTuple,
+        **(extra or {}),
+    }
+    exec(compile(module, str(path), "exec"), env)
+    return types.SimpleNamespace(**{name: env[name] for name in names})
+
+
+def _base_defs():
+    base_py = base.ROOT / "srt/mem_cache/pool_host/base.py"
+    return load_module_defs(
+        base_py,
+        ["HostBacking", "sync_fixed_hicache_size", "resolve_host_capacity"],
+    )
+
+
+def _plan_math() -> None:
+    print("pre-pin backing plan:")
+    defs = _base_defs()
+    resolve = defs.resolve_host_capacity
+    page = PAGE_SIZE
+
+    class FakeDtype:
+        itemsize = 1
+
+    class FakeDevicePool:
+        row_dim = 8
+        head_dim = 4
+        layer_num = 3
+        store_dtype = FakeDtype()
+        size = 1000
+
+    # Device capacity floors, then rounds the page count up the same way
+    # HostKVCache.__init__ always has.
+    size, page_num = resolve(
+        size_per_token=7, host_to_device_ratio=0.02, host_size=0,
+        device_size=1000, page_size=page,
+    )
+    check(
+        "ratio sizing rounds capacity up one page",
+        size == 24 and page_num == 6,
+        f"size={size} page_num={page_num}",
+    )
+    size, page_num = resolve(
+        size_per_token=1000, host_to_device_ratio=0, host_size=1,
+        device_size=1000, page_size=page,
+    )
+    check(
+        "host_size is consumed whole and reserved",
+        size == 1_000_004 and page_num == 250_001,
+        f"size={size} page_num={page_num}",
+    )
+    size, page_num = resolve(
+        size_per_token=7, host_to_device_ratio=0, host_size=0,
+        device_size=1000, page_size=page,
+    )
+    check(
+        "hicache-size 0 without a ratio plans no backing",
+        size == page and page_num == 1,
+        f"size={size} page_num={page_num}",
+    )
+
+    mha = load_class_methods(
+        base.ROOT / "srt/mem_cache/pool_host/mha.py",
+        "MHATokenToKVPoolHost",
+        ["plan_size_per_token", "plan_host_backing"],
+        extra={
+            "HostBacking": defs.HostBacking,
+            "resolve_host_capacity": resolve,
+        },
+    )
+    mha_spt = mha.plan_size_per_token(
+        FakeDevicePool(), mtp_draft_device_pools=[FakeDevicePool()]
+    )
+    check(
+        "MHA plan size counts target and draft layers",
+        mha_spt == 4 * 2 * (3 + 1) * 1 * 2,
+        str(mha_spt),
+    )
+    backing = mha.plan_host_backing(
+        device_pool=FakeDevicePool(),
+        host_to_device_ratio=0.02,
+        host_size=0,
+        page_size=page,
+        mtp_draft_device_pools=[FakeDevicePool()],
+    )
+    check(
+        "MHA plan reserves the exact rounded page allocation",
+        backing.size == 24
+        and backing.page_num == 6
+        and backing.size_per_token == mha_spt
+        and backing.nbytes == 24 * mha_spt,
+        str(backing),
+    )
+
+    qsa = load_class_methods(
+        base.ROOT / "srt/mem_cache/pool_host/qsa.py",
+        "QSAIndexerPoolHost",
+        ["_page_shape", "plan_host_backing"],
+        extra={"HostBacking": defs.HostBacking},
+    )
+    qsa_pool = types.SimpleNamespace(
+        qsa_compress_ratio=2,
+        qsa_compressed_k_buffer_pool=[
+            [torch.zeros(3, dtype=torch.uint8)],
+            [torch.zeros(3, dtype=torch.uint8)],
+        ],
+    )
+    buffers, item_bytes = qsa._page_shape(qsa_pool, page)
+    check(
+        "QSA page shape packs every indexer layer",
+        len(buffers) == 2 and item_bytes == 6,
+        f"buffers={len(buffers)} item_bytes={item_bytes}",
+    )
+    indexer = qsa.plan_host_backing(
+        device_pool=qsa_pool, anchor_page_num=5, page_size=page
+    )
+    check(
+        "QSA plan follows the anchor page count",
+        indexer.size == 20 and indexer.nbytes == 2 * 5 * 6,
+        str(indexer),
+    )
+
+
+def test_preflight_budget() -> None:
+    print("pre-pin budget reservation:")
+    mod = base.pipe_mod
+    budget_cls = mod.BufferStagingBudget
+    plan_cls = mod.BufferBackingPlan
+    refused = mod.BufferStagingBudgetExceeded
+
+    pins = []
+
+    def pin_pool(name, nbytes):
+        pins.append(name)
+        return nbytes
+
+    plan = plan_cls(
+        pools=[("kv", 256), ("mamba", 64)],
+        kv_page_bytes=64,
+    )
+    refused_early = False
+    try:
+        budget_cls.from_plan(plan, limit_bytes=256)
+    except refused:
+        refused_early = True
+    check(
+        "over-budget plan is refused before any pool is pinned",
+        refused_early and pins == [],
+        str(pins),
+    )
+
+    budget = budget_cls.from_plan(plan, limit_bytes=320)
+    snap = budget.snapshot()
+    check(
+        "reserved backing is counted at plan time",
+        snap["reserved_bytes"] == 320
+        and snap["pinned_allocated_bytes"] == 320
+        and snap["pinned_current_bytes"] == 320
+        and snap["pinned_peak_bytes"] == 320
+        and snap["backing_bytes"] == 0,
+        str(snap),
+    )
+    check(
+        "the reservation counts both pools",
+        snap["pools"] == {"kv": 256, "mamba": 64},
+        str(snap["pools"]),
+    )
+
+    class Planned:
+        pinned_backing_bytes = 256
+
+    kv_planned = Planned()
+    budget.register("kv", kv_planned)
+    snap = budget.snapshot()
+    check(
+        "register moves the reservation into backing",
+        snap["reserved_bytes"] == 64
+        and snap["backing_bytes"] == 256
+        and snap["pinned_allocated_bytes"] == 320
+        and snap["pinned_current_bytes"] == 320,
+        str(snap),
+    )
+
+    class Wrong:
+        pinned_backing_bytes = 32
+
+    mismatch = False
+    try:
+        budget.register("mamba", Wrong())
+    except refused:
+        mismatch = True
+    check("a pool that under-allocates fails registration", mismatch)
+    check(
+        "a refused mismatch leaves the reservation intact",
+        budget.snapshot()["reserved_bytes"] == 64
+        and budget.snapshot()["pinned_allocated_bytes"] == 320,
+    )
+
+    class Exact:
+        pinned_backing_bytes = 64
+
+    budget.register("mamba", Exact())
+    check(
+        "a fully registered plan has no reservation left",
+        budget.snapshot()["reserved_bytes"] == 0
+        and budget.snapshot()["backing_bytes"] == 320,
+        str(budget.snapshot()),
+    )
+
+    post_pin = budget_cls(limit_bytes=100, kv_page_bytes=64)
+    pinned_pool = types.SimpleNamespace(pinned_backing_bytes=100)
+    post_pin.register("kv", pinned_pool)
+    late = False
+    try:
+        post_pin.register(
+            "extra", types.SimpleNamespace(pinned_backing_bytes=1)
+        )
+    except refused:
+        late = True
+    check(
+        "post-pin registrations cannot exceed the cap",
+        late and post_pin.snapshot()["pinned_allocated_bytes"] == 100,
+        str(post_pin.snapshot()),
+    )
+
+    budget.register_scratch("indexer", 16)
+    budget.note_scratch_live(16)
+    snap = budget.snapshot()
+    check(
+        "scratch is tracked separately from pinned backing",
+        snap["scratch_reserved_bytes"] == 16
+        and snap["scratch_live_bytes"] == 16
+        and snap["scratch_peak_bytes"] == 16
+        and snap["pinned_allocated_bytes"] == 320
+        and snap["backing_bytes"] == 320,
+        str(snap),
+    )
+    check(
+        "scratch does not count as a staging lease",
+        budget.can_lease(PAGE_BYTES)
+        and snap["leased_bytes"] == 0
+        and snap["high_water_bytes"] == 0,
+        str(snap),
+    )
+    budget.note_scratch_live(-16)
+    check(
+        "scratch idle keeps its reservation and peak",
+        budget.snapshot()["scratch_live_bytes"] == 0
+        and budget.snapshot()["scratch_peak_bytes"] == 16,
+        str(budget.snapshot()),
+    )
+
+
+class SegmentHostPool(base.FakeHostPool):
+    """Host pool whose pages are one contiguous run, like the real pools."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.segment_reads = 0
+        self.dummy_reads = 0
+
+    def page_contiguous_segments(self, offset):
+        self.segment_reads += 1
+        page = int(offset) // self.page_size
+        return [self.data[page * self.page_size : (page + 1) * self.page_size].reshape(-1)]
+
+    def get_dummy_flat_data_page(self):
+        self.dummy_reads += 1
+        return super().get_dummy_flat_data_page()
+
+
+class ScratchHostPool(base.FakeHostPool):
+    """Host pool without contiguous page runs; needs bounded pageable scratch."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.scratch_pages = 0
+        self.dummy_reads = 0
+
+    def page_contiguous_segments(self, offset):
+        return None
+
+    def get_pageable_scratch_page(self):
+        self.scratch_pages += 1
+        return torch.empty(self.page_size * self.item_bytes, dtype=torch.uint8)
+
+    def get_dummy_flat_data_page(self):
+        self.dummy_reads += 1
+        return super().get_dummy_flat_data_page()
+
+
+def _file_backend(name="stream-read"):
+    directory = __import__("tempfile").mkdtemp(prefix=f"hicache-{name}-")
+    base._TEMP_DIRS.append(directory)
+    return base.HiCacheFile(base._storage_config(), file_path=directory), directory
+
+
+def _page_bytes(pool, page=0):
+    return pool.data[page * pool.page_size : (page + 1) * pool.page_size].clone()
+
+
+def test_segment_contract() -> None:
+    print("contiguous page segments:")
+    mha = load_class_methods(
+        base.ROOT / "srt/mem_cache/pool_host/mha.py",
+        "MHATokenToKVPoolHost",
+        ["page_contiguous_segments"],
+        extra={"HostBacking": _base_defs().HostBacking},
+    )
+    pages, layers, page, heads, dim = 4, 3, PAGE_SIZE, 2, 4
+    real = 2
+
+    class FakeMHA:
+        page_size = page
+        layer_num = layers
+        head_dim = dim
+        head_num = heads
+
+        def __init__(self, layout):
+            self.layout = layout
+            size = pages * page
+            if layout == "page_first_direct":
+                shape = (2, pages, layers, page, heads, dim)
+            elif layout == "page_first":
+                shape = (2, size, layers, heads, dim)
+            else:
+                shape = (2, layers, size, heads, dim)
+            self.kv_buffer = torch.arange(
+                2 * size * layers * heads * dim, dtype=torch.uint8
+            ).reshape(shape)
+
+        @property
+        def k_buffer(self):
+            return self.kv_buffer[0]
+
+        @property
+        def v_buffer(self):
+            return self.kv_buffer[1]
+
+        def expected_page(self, index):
+            if self.layout == "page_first_direct":
+                return self.kv_buffer[:, index // page].reshape(-1)
+            if self.layout == "page_first":
+                return self.kv_buffer[
+                    :, index : index + page
+                ].reshape(-1)
+            return self.kv_buffer[:, :, index : index + page].reshape(-1)
+
+    for layout in ("page_first_direct", "page_first", "layer_first"):
+        inst = FakeMHA(layout)
+        inst.size_per_token = 2 * layers * heads * dim
+        segments = mha.page_contiguous_segments(inst, real * page)
+        expected = inst.expected_page(real * page)
+        check(
+            f"{layout} segments cover the flattened page exactly",
+            segments is not None
+            and torch.cat(segments).tolist() == expected.tolist()
+            and sum(s.numel() for s in segments) == page * inst.size_per_token,
+            f"segments={None if segments is None else len(segments)}",
+        )
+    inst = FakeMHA("page_first_direct")
+    inst.size_per_token = 2 * layers * heads * dim
+    check(
+        "MHA segments refuse a misaligned page offset",
+        mha.page_contiguous_segments(inst, real * page + 1) is None,
+    )
+    generic = load_class_methods(
+        base.ROOT / "srt/mem_cache/pool_host/base.py",
+        "HostKVCache",
+        ["page_contiguous_segments"],
+        extra={"HostBacking": _base_defs().HostBacking},
+    )
+    check(
+        "the base pool keeps the scratch fallback",
+        generic.page_contiguous_segments(types.SimpleNamespace(), 0) is None,
+    )
+
+    mamba_py = base.ROOT / "srt/mem_cache/pool_host/mamba.py"
+    defs = _base_defs()
+    mamba = load_class_methods(
+        mamba_py,
+        "MambaPoolHost",
+        ["_iter_page_tensors", "page_contiguous_segments"],
+        extra={
+            "HostBacking": defs.HostBacking,
+            "resolve_host_capacity": defs.resolve_host_capacity,
+        },
+    )
+
+    class FakeMamba(mamba):
+        layout = "page_first_direct"
+        page_size = 1
+        temporal_buffer = torch.arange(8, dtype=torch.uint8)
+        conv_buffer = [torch.arange(4, dtype=torch.uint8).repeat(4, 1)]
+        slot_state_buffers = [
+            torch.arange(2, dtype=torch.uint8).repeat(4, 1),
+            torch.arange(3, dtype=torch.uint8).repeat(4, 1),
+        ]
+
+    slot = 3
+    mt = FakeMamba()
+    mt.size_per_token = 1 + 4 + 2 + 3
+    segments = mamba.page_contiguous_segments(mt, slot)
+    expected = torch.cat(
+        [
+            t.contiguous().reshape(-1).view(torch.uint8)
+            for t in mamba._iter_page_tensors(mt, slot)
+        ]
+    )
+    check(
+        "Mamba segments cover the page tensors in flat order",
+        segments is not None and torch.cat(segments).tolist() == expected.tolist(),
+        f"segments={None if segments is None else len(segments)}",
+    )
+
+    class FakeMambaLayerFirst(mamba):
+        layout = "layer_first"
+        page_size = 2
+        num_mamba_layers = 2
+
+        def __init__(self):
+            self.temporal_buffer = torch.arange(16, dtype=torch.uint8).reshape(
+                2, 8
+            )
+            self.conv_buffer = [
+                torch.arange(32, dtype=torch.uint8).reshape(2, 8, 2)
+            ]
+            self.slot_state_buffers = [
+                torch.arange(16, dtype=torch.uint8).reshape(8, 2)
+            ]
+
+    mt = FakeMambaLayerFirst()
+    mt.size_per_token = 2 * 2 + 2 + 2
+    segments = mamba.page_contiguous_segments(mt, 2)
+    expected = torch.cat(
+        [
+            t.contiguous().reshape(-1).view(torch.uint8)
+            for t in mamba._iter_page_tensors(mt, 2)
+        ]
+    )
+    check(
+        "layer_first Mamba segments cover the page tensors in flat order",
+        segments is not None and torch.cat(segments).tolist() == expected.tolist(),
+        f"segments={None if segments is None else len(segments)}",
+    )
+
+    paged_py = base.ROOT / "srt/mem_cache/memory_pool_host.py"
+    paged = load_class_methods(
+        paged_py, "DeepSeekV4PagedHostPool", ["page_contiguous_segments"]
+    )
+
+    class FakeIndexer:
+        slot_page_size = 2
+        item_bytes = 3
+        layer_num = 2
+        layout = "page_first_direct"
+
+        def __init__(self):
+            self.kv_buffer = torch.arange(
+                4 * 2 * 3, dtype=torch.uint8
+            ).reshape(4, 2, 1, 3)
+
+    pool = FakeIndexer()
+    segments = paged.page_contiguous_segments(pool, 4)
+    expected = pool.kv_buffer[2].reshape(-1)
+    check(
+        "indexer segments cover one compressed page exactly",
+        segments is not None and torch.cat(segments).tolist() == expected.tolist(),
+        f"segments={None if segments is None else len(segments)}",
+    )
+
+
+def test_file_read_path() -> None:
+    print("dummy-free file read path:")
+    backend, directory = _file_backend()
+    pool = SegmentHostPool(PAGE_SIZE, 4, 4, fill=7)
+    backend.register_mem_host_pool_v2(pool, PoolName.KV)
+    transfer = PoolTransfer(
+        name=PoolName.KV,
+        host_indices=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+        keys=["page-a"],
+    )
+    check(
+        "segment write succeeds", backend.batch_set_v2([transfer])[PoolName.KV][0]
+    )
+
+    page = _page_bytes(pool)
+    pool.data.zero_()
+    result = backend.batch_get_v2([transfer])[PoolName.KV][0]
+    check(
+        "segment read lands the exact page bytes",
+        result
+        and torch.equal(_page_bytes(pool), page)
+        and pool.segment_reads >= 1,
+        f"segment_reads={pool.segment_reads}",
+    )
+    check(
+        "the segment read path never asks for a pinned dummy",
+        pool.dummy_reads == 0,
+        f"dummy_reads={pool.dummy_reads}",
+    )
+    files = list(Path(directory).glob("page-a*.bin"))
+    check(
+        "the file backend wrote exactly one page file",
+        len(files) == 1,
+        str([p.name for p in files]),
+    )
+    stored = files[0].read_bytes() if files else b""
+    check(
+        "the stored file keeps the flat page layout",
+        stored == page.numpy().tobytes(),
+        f"len={len(stored)}",
+    )
+
+    # A short file must fail the read without publishing a partial page.
+    if files:
+        files[0].write_bytes(stored[:-4])
+    pool.data.zero_()
+    failed = backend.batch_get_v2([transfer])[PoolName.KV][0]
+    check(
+        "a truncated page fails the read and leaves the pool untouched",
+        not failed and not torch.any(pool.data),
+        f"success={failed}",
+    )
+
+    # Fallback: no contiguous runs, one pageable scratch page, no dummy.
+    fallback, _ = _file_backend("stream-scratch")
+    scratch_pool = ScratchHostPool(PAGE_SIZE, 4, 4, fill=9)
+    fallback.register_mem_host_pool_v2(scratch_pool, PoolName.KV)
+    check(
+        "scratch-backed write succeeds",
+        fallback.batch_set_v2([transfer])[PoolName.KV][0],
+    )
+    page = _page_bytes(scratch_pool)
+    scratch_pool.data.zero_()
+    scratch_pool.scratch_pages = 0
+    budget = base.pipe_mod.BufferStagingBudget(
+        limit_bytes=1 << 20, kv_page_bytes=PAGE_BYTES
+    )
+    fallback.staging_budget = budget
+    result = fallback.batch_get_v2([transfer])[PoolName.KV][0]
+    check(
+        "scratch-backed read lands the exact page bytes",
+        result and torch.equal(_page_bytes(scratch_pool), page),
+        f"success={result}",
+    )
+    check(
+        "scratch-backed read allocates one bounded page",
+        scratch_pool.scratch_pages == 1,
+        f"scratch_pages={scratch_pool.scratch_pages}",
+    )
+    check(
+        "scratch-backed read never asks for a pinned dummy",
+        scratch_pool.dummy_reads == 0,
+        f"dummy_reads={scratch_pool.dummy_reads}",
+    )
+    snap = budget.snapshot()
+    check(
+        "pageable scratch peaks at one page",
+        snap["scratch_peak_bytes"] == PAGE_BYTES and snap["scratch_live_bytes"] == 0,
+        str(snap),
+    )
+
+
+def test_generic_page_get() -> None:
+    print("generic page get:")
+    controller_py = base.ROOT / "srt/managers/cache_controller.py"
+    methods = load_class_methods(
+        controller_py,
+        "HiCacheController",
+        ["_generic_page_get", "_generic_page_get_dummy"],
+        extra={"logger": __import__("logging").getLogger("trial")},
+    )
+
+    backend, _ = _file_backend("stream-generic")
+    pool = SegmentHostPool(PAGE_SIZE, 4, 4, fill=3)
+    backend.register_mem_host_pool_v2(pool, PoolName.KV)
+    transfer = PoolTransfer(
+        name=PoolName.KV,
+        host_indices=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+        keys=["hash-g"],
+    )
+    backend.batch_set_v2([transfer])
+
+    operation = types.SimpleNamespace(
+        request_id="op-1", is_terminated=lambda: False
+    )
+    fake_self = types.SimpleNamespace(
+        storage_host_pool=pool,
+        storage_backend=backend,
+        page_size=PAGE_SIZE,
+        staging_budget=base.pipe_mod.BufferStagingBudget(
+            limit_bytes=1 << 20, kv_page_bytes=PAGE_BYTES
+        ),
+        _generic_page_get_dummy=methods._generic_page_get_dummy,
+        _note_scratch=lambda _n: None,
+    )
+    page = _page_bytes(pool)
+    pool.data.zero_()
+    count = methods._generic_page_get(
+        fake_self, operation, ["hash-g"], torch.tensor([0, 1, 2, 3])
+    )
+    check(
+        "generic get reads the page into the host pool",
+        count == 1 and torch.equal(_page_bytes(pool), page),
+        f"count={count}",
+    )
+    check(
+        "segmented generic get never pins a dummy",
+        pool.dummy_reads == 0,
+        f"dummy_reads={pool.dummy_reads}",
+    )
+
+    scratch_backend, _ = _file_backend("stream-generic-scratch")
+    scratch_pool = ScratchHostPool(PAGE_SIZE, 4, 4, fill=5)
+    scratch_backend.register_mem_host_pool_v2(scratch_pool, PoolName.KV)
+    scratch_backend.batch_set_v2([transfer])
+    page = _page_bytes(scratch_pool)
+    scratch_pool.data.zero_()
+    scratch_pool.scratch_pages = 0
+    budget = base.pipe_mod.BufferStagingBudget(
+        limit_bytes=1 << 20, kv_page_bytes=PAGE_BYTES
+    )
+    fake_self = types.SimpleNamespace(
+        storage_host_pool=scratch_pool,
+        storage_backend=scratch_backend,
+        page_size=PAGE_SIZE,
+        staging_budget=budget,
+        _generic_page_get_dummy=methods._generic_page_get_dummy,
+        _note_scratch=lambda _n: None,
+    )
+    count = methods._generic_page_get(
+        fake_self, operation, ["hash-g"], torch.tensor([0, 1, 2, 3])
+    )
+    check(
+        "generic get falls back to one pageable scratch page",
+        count == 1
+        and torch.equal(_page_bytes(scratch_pool), page)
+        and scratch_pool.scratch_pages == 1
+        and scratch_pool.dummy_reads == 0,
+        f"count={count} scratch={scratch_pool.scratch_pages}",
+    )
+    check(
+        "generic get scratch peak is one page",
+        budget.snapshot()["scratch_peak_bytes"] == PAGE_BYTES,
+        str(budget.snapshot()),
+    )
+
+    # Backends without batch_get_segments still avoid pinned dummies.
+    class BatchGetOnly:
+        def __init__(self, data):
+            self.data = data
+
+        def batch_get(self, keys, dst_pages):
+            for key, dst in zip(keys, dst_pages):
+                if key not in self.data:
+                    return [None]
+                dst.view(torch.uint8).copy_(
+                    torch.frombuffer(self.data[key], dtype=torch.uint8)
+                )
+            return list(dst_pages)
+
+    payload = bytes(range(PAGE_BYTES))
+    plain_pool = ScratchHostPool(PAGE_SIZE, 4, 4)
+    plain_pool.data.zero_()
+    fake_self = types.SimpleNamespace(
+        storage_host_pool=plain_pool,
+        storage_backend=BatchGetOnly({"hash-g": payload}),
+        page_size=PAGE_SIZE,
+        staging_budget=None,
+        _generic_page_get_dummy=methods._generic_page_get_dummy,
+        _note_scratch=lambda _n: None,
+    )
+    count = methods._generic_page_get(
+        fake_self, operation, ["hash-g"], torch.tensor([0, 1, 2, 3])
+    )
+    check(
+        "legacy backends read through pageable scratch, not a dummy",
+        count == 1
+        and _page_bytes(plain_pool).numpy().tobytes() == payload
+        and plain_pool.scratch_pages == 1
+        and plain_pool.dummy_reads == 0,
+        f"count={count} scratch={plain_pool.scratch_pages} dummy={plain_pool.dummy_reads}",
+    )
+
+    missing_pool = ScratchHostPool(PAGE_SIZE, 4, 4)
+    fake_self = types.SimpleNamespace(
+        storage_host_pool=missing_pool,
+        storage_backend=BatchGetOnly({}),
+        page_size=PAGE_SIZE,
+        staging_budget=None,
+        _generic_page_get_dummy=methods._generic_page_get_dummy,
+        _note_scratch=lambda _n: None,
+    )
+    count = methods._generic_page_get(
+        fake_self, operation, ["hash-g"], torch.tensor([0, 1, 2, 3])
+    )
+    check(
+        "a missing page acknowledges zero without writing",
+        count == 0 and not torch.any(missing_pool.data),
+        f"count={count}",
+    )
+
+
+def test_prepin_wiring() -> None:
+    print("pre-pin wiring:")
+    assembler = (
+        base.ROOT / "srt/mem_cache/hybrid_cache/hybrid_pool_assembler.py"
+    ).read_text()
+    attach = assembler.split("def attach_hybrid_pool_to_unified_cache")[1].split(
+        "\ndef "
+    )[0]
+    plan_at = attach.find("plan_buffer_backing(")
+    reserve_at = attach.find("BufferStagingBudget.from_plan(")
+    build_at = attach.find("strategy.build(")
+    check(
+        "the backing plan is resolved before any host pool is built",
+        -1 < plan_at < reserve_at < build_at,
+        f"plan={plan_at} reserve={reserve_at} build={build_at}",
+    )
+
+    pipeline = (base.ROOT / "srt/mem_cache/buffer_mode/pipeline.py").read_text()
+    build_fn = pipeline.split("def _build_staging_budget")[1].split("\ndef ")[0]
+    check(
+        "the pipeline adopts the pre-pin reservation and registers scratch",
+        "_trial_staging_budget" in build_fn
+        and "register_scratch" in build_fn
+        and "enforce()" in build_fn,
+    )
+
+    controller = (base.ROOT / "srt/managers/cache_controller.py").read_text()
+    generic = controller.split("def _generic_page_get(")[1].split(
+        "def _generic_page_get_dummy"
+    )[0]
+    check(
+        "the generic page get never allocates a pinned dummy",
+        "get_dummy_flat_data_page" not in generic
+        and "get_pageable_scratch_page" in generic,
+    )
+    storage = (base.ROOT / "srt/mem_cache/hicache_storage.py").read_text()
+    read_page = storage.split("def _read_page(")[1].split("\ndef ")[0]
+    check(
+        "the file page read prefers pool segments over any scratch page",
+        "_read_into_segments" in read_page
+        and read_page.find("_read_into_segments") < read_page.find("scratch"),
+    )
+    for name, marker in (
+        ("srt/mem_cache/pool_host/base.py", "def pinned_backing_bytes"),
+        ("srt/mem_cache/pool_host/mha.py", "def page_contiguous_segments"),
+        ("srt/mem_cache/pool_host/mamba.py", "def page_contiguous_segments"),
+        ("srt/mem_cache/pool_host/qsa.py", "def plan_host_backing"),
+        ("srt/mem_cache/memory_pool_host.py", "def page_contiguous_segments"),
+        ("srt/mem_cache/hicache_storage.py", "def batch_get_segments"),
+        ("srt/managers/cache_controller.py", "batch_get_segments"),
+    ):
+        check(
+            f"{name} carries the new hook",
+            marker in (base.ROOT / name).read_text(),
         )
 
 
@@ -1147,6 +1973,12 @@ def main() -> int:
         test_missing_recurrent()
         test_failed_transfer()
         test_aborted_window()
+        _plan_math()
+        test_preflight_budget()
+        test_segment_contract()
+        test_file_read_path()
+        test_generic_page_get()
+        test_prepin_wiring()
         test_stats_readback()
     finally:
         import shutil

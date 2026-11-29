@@ -17,19 +17,35 @@ or restored even though the file store and the beliefs support it.
 This patch keeps the proven single-span path for spans that fit and adds a
 windowed path for spans that do not:
 
-1. **One aggregate staging budget.** `BufferStagingBudget` registers every
-   unique host pool backing the buffer-mode stack, keyed by the pool object so
-   KV and auxiliary pools shared across components are counted once:
-   `backing_bytes = Σ size × size_per_token` for every `entry_map` pool,
-   idle or active, KV or recurrent/SWA/sidecar. Leases are taken per window
-   and direction (`lease(nbytes, "write"|"read")`), over-budget leases are
-   refused (`BufferStagingBudgetExceeded` for backing, a boolean refusal for
-   staging), and `SGLANG_HICACHE_STAGING_BUDGET_BYTES` (0 = no cap) caps the
-   total. The readback carries limit, backing, high-water, currently leased,
-   completed write/read window counts and refusal count; the trial scheduler
-   stats expose `hicache_staging_{limit,backing,high_water,leased}_bytes`,
+1. **One aggregate pinned budget, reserved before the first pin.**
+   `BufferBackingPlan` resolves the rounded capacity every pool of the stack
+   will pin from the device pools and memory configuration alone:
+   `HostKVCache`/`MambaPoolHost` round through `resolve_host_capacity`,
+   `MHATokenToKVPoolHost` plans its size per token, and
+   `QSAIndexerPoolHost` plans from the anchor page count, so the plan is the
+   allocation, including the extra page upstream rounding always adds. `attach_hybrid_pool_to_unified_cache` calls
+   `BufferStagingBudget.from_plan` *before* `strategy.build` constructs the
+   first host pool, so an over-budget configuration raises with nothing
+   pinned. `_build_staging_budget` adopts that reservation, and `register`
+   verifies that each real pool pinned exactly the planned bytes (a mismatch
+   raises) instead of trusting a post-pin sum. `pinned_allocated_bytes` is
+   therefore the actual unique backing of every `entry_map` pool, idle or
+   active, KV or recurrent/SWA/indexer/PLE, with `pinned_current` and
+   `pinned_peak` tracking it. One bounded *pageable* scratch page per pool
+   whose layout has no contiguous page runs is counted separately
+   (`scratch_{reserved,live,peak}`), never as pinned backing. Leases are
+   taken per window and direction (`lease(nbytes, "write"|"read")`),
+   over-budget leases are refused (`BufferStagingBudgetExceeded` for backing,
+   a boolean refusal for staging), and `SGLANG_HICACHE_STAGING_BUDGET_BYTES`
+   (0 = no cap) caps the total. The readback carries limit, backing, reserved,
+   pinned allocated/current/peak, scratch reserved/peak, the staging-lease
+   high-water, currently leased, completed write/read window counts and
+   refusal count; the trial scheduler stats expose
+   `hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`,
    `hicache_staging_windows_{write,read}` and `hicache_staging_refusals`, and
-   Prometheus publishes the same names as `sglang:hicache_staging_*`. The
+   Prometheus publishes the same names as `sglang:hicache_staging_*`.
+   `high_water_bytes` is the **lease** high-water (a window reuses registered
+   backing); the pinned figure is the separate `pinned_peak_bytes`. The
    backing figure deliberately counts *unique* allocations. M1's measured
    ~59 MB per Mamba slot is not used as a sizing target.
 2. **Windowed write.** `enqueue_backup_intent` plans page-aligned batches over
@@ -75,6 +91,24 @@ windowed path for spans that do not:
    not who owns the finished insert or how the compound belief is published.
    The short fix stays as proven; no focused regression asked for a different
    component boundary.
+6. **Dummy-free file I/O.** `HostKVCache.page_contiguous_segments(index)`
+   exposes one stored page as flat contiguous runs in file byte order: MHA
+   emits one run per (k/v, layer) for `page_first_direct`/`layer_first` and
+   one per side for `page_first`; Mamba emits its temporal, conv and
+   side-state buffers; `DeepSeekV4PagedHostPool` (the QSA indexer) emits its
+   page rows.
+   `HiCacheFile._read_page`/`_write_page`, the new `batch_get_segments`, and
+   `_generic_page_get` then move the page straight into or out of those runs,
+   preserving the exact flat page layout (one `.bin` per key, sidecars
+   suffixed as before). A layout without contiguous runs uses one bounded
+   *pageable* scratch page (`get_pageable_scratch_page`), freed immediately
+   and booked only in the scratch counters; the old pinned dummy page remains
+   only as the fallback for a host pool without the new hooks. The file size
+   is checked before a read touches the pool, so a truncated page fails
+   (`False`, no publication) without leaving a half-written staging page.
+   This removes the `STORAGE_BATCH_SIZE` pinned dummy batch in
+   `_generic_page_get` and the per-page pinned dummy the file backend
+   allocated for target/draft KV, QSA and Mamba sidecars outside the ledger.
 
 The CPU gate is the existing two-profile replay:
 
@@ -83,7 +117,7 @@ TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk
 ```
 
 Its trial replay now runs both focused files, `tests/check_hicache_disk.py`
-(124 checks, patch 66) and `tests/check_hicache_stream.py` (100 checks, this
+(124 checks, patch 66) and `tests/check_hicache_stream.py` (159 checks, this
 patch). The stream test drives a real `HiCacheFile` store in a temporary
 directory and loads the patched modules by path, so it needs no GPU and no
 SGLang runtime. It covers: a three-window write (one D2H/storage write/free
@@ -93,22 +127,33 @@ single-window write, staging drained), a three-window restore (one fetch per
 window, one load per window plus the aux-only final copy, no publication or
 credit before the last copy, plan carrying the full span and the recurrent
 slot, per-window KV and indexer bytes, recurrent value, lease peak equal to
-one window plus the slot, everything drained), the budget (backing over all
-pools including idle and recurrent, high-water, refused over-budget leases,
-a backing limit that refuses construction, a full budget that drops the
-write), an incomplete final storage batch (that window's KV belief withheld,
-the recurrent state never published alone, earlier windows still published,
-staging/pin/lease freed, only completed windows counted), a deleted required
-sidecar (no hold, publication or credit, drained, device windows freed, retry
-restores and credits), a deleted recurrent file (the compound restore fails
-`aux_missing` with no KV-only false hit, everything drains, the retry restores
-KV and the recurrent slot together), a partial KV window (nothing published,
-zero credit, drained, retry restores, only completed windows counted), a short
-arena between windows (the next window defers without settling, holding no
-lease, and the deferral restarts exactly the missing window), an abort while a
-window read is in flight (nothing published, lease and occupied span
-returned, the late ack draining exactly once, the retry reusing the same
-slots), and the stats/Prometheus readback.
+one window plus the slot, everything drained), the budget (pinned backing over
+all pools including idle and recurrent, lease high-water, refused over-budget
+leases, a backing limit that refuses construction, a full budget that drops
+the write), pre-pin accounting (the shared rounded-capacity formula, the exact
+per-pool plan for MHA/QSA, an over-budget plan refused with no pool pinned, a
+reservation verified on registration and a mismatch refused, post-pin
+registration capped, scratch booked and peaked separately from pinned
+backing), the page-segment contract (all three MHA layouts, Mamba buffers and
+indexer rows reproduce the flat stored page exactly; a missing hook keeps the
+fallback), the dummy-free file path (segments read/written in place with no
+dummy, exact file bytes, a truncated file failing without touching the pool,
+pageable scratch fallback with its peak, generic page get through segments,
+through scratch for a legacy backend or a pool without runs, and a missing
+page acknowledging zero), an incomplete final storage batch (that window's KV
+belief withheld, the recurrent state never published alone, earlier windows
+still published, staging/pin/lease freed, only completed windows counted), a
+deleted required sidecar (no hold, publication or credit, drained, device
+windows freed, retry restores and credits), a deleted recurrent file (the
+compound restore fails `aux_missing` with no KV-only false hit, everything
+drains, the retry restores KV and the recurrent slot together), a partial KV
+window (nothing published, zero credit, drained, retry restores, only
+completed windows counted), a short arena between windows (the next window
+defers without settling, holding no lease, and the deferral restarts exactly
+the missing window), an abort while a window read is in flight (nothing
+published, lease and occupied span returned, the late ack draining exactly
+once, the retry reusing the same slots), the pre-pin wiring order in the
+assembler, and the stats/Prometheus readback.
 
 Not covered here: GPU numerics of the restored windows, the real 96k
 streaming qualification (the next milestone feature), and SWA-only read
