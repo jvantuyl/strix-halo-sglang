@@ -249,11 +249,14 @@ nonzero, without creating or repairing anything, unless all of these hold:
 
 - `QWEN38_HICACHE_MOUNT` is itself an ext4 mount point (not a directory on
   `/` or the `$HOME` filesystem) and is mounted read-write;
-- `QWEN38_HICACHE_STORE` exists inside that mount and is writable;
+- `QWEN38_HICACHE_STORE` is a strict child of that mount (never the mount
+  root), exists and is writable;
+- the store's own nearest mount target, fstype and backing source match the
+  validated mount, so a nested filesystem or bind mount is refused;
 - `QWEN38_HICACHE_ENABLE` is exactly `0` or `1`.
 
-Only the store child is bound at `/storage`. The opt-in adds the audited
-buffer-only file-backend shape (`--enable-hierarchical-cache
+Only the canonical store child is bound at `/storage`. The opt-in adds the
+audited buffer-only file-backend shape (`--enable-hierarchical-cache
 --hicache-host-memory-mode buffer_only --hicache-storage-backend file
 --hicache-write-policy write_through --hicache-size 0 --hicache-ratio 0.003
 --enable-metrics`) and the approved limits through the container environment:

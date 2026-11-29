@@ -10,8 +10,9 @@ container, GPU, mount or service is touched:
   audited buffer-only flags, the 512 MiB staging cap and the approved file-store
   limits;
 * a missing store, wrong filesystem type, root/home filesystem, read-only
-  mount, store outside the mount, non-writable store or a non-0/1 switch fails
-  closed before Docker is invoked and never creates the store.
+  mount, store outside the mount, store equal to the mount root, a store on a
+  nested foreign or same-device bind mount, a non-writable store or a non-0/1
+  switch fails closed before Docker is invoked and never creates the store.
 """
 
 from __future__ import annotations
@@ -48,14 +49,20 @@ while [ $# -gt 0 ]; do
         *) shift ;;
     esac
 done
+fstype="${STUB_FSTYPE:-ext4}"
+mount_target="${STUB_TARGET:-$target}"
+source="${STUB_SOURCE:-$target}"
+# A normal store child reports the approved mount as its nearest mount; the
+# STUB_STORE_* knobs model a nested mount or bind mount instead.
+if [ -n "${STUB_STORE_PATH:-}" ] && [ "$target" = "$STUB_STORE_PATH" ]; then
+    fstype="${STUB_STORE_FSTYPE:-$fstype}"
+    mount_target="${STUB_STORE_TARGET:-${STUB_MOUNT_PATH:-$mount_target}}"
+    source="${STUB_STORE_SOURCE:-${STUB_MOUNT_SOURCE:-$source}}"
+fi
 case "$field" in
-    FSTYPE) printf '%s\\n' "${STUB_FSTYPE:-ext4}" ;;
-    TARGET)
-        if [ -n "${STUB_TARGET:-}" ]; then printf '%s\\n' "$STUB_TARGET"
-        else printf '%s\\n' "$target"; fi ;;
-    SOURCE)
-        if [ -n "${STUB_SOURCE:-}" ]; then printf '%s\\n' "$STUB_SOURCE"
-        else printf '%s\\n' "$target"; fi ;;
+    FSTYPE) printf '%s\\n' "$fstype" ;;
+    TARGET) printf '%s\\n' "$mount_target" ;;
+    SOURCE) printf '%s\\n' "$source" ;;
     OPTIONS) printf '%s\\n' "${STUB_OPTIONS:-rw,relatime}" ;;
 esac
 exit 0
@@ -111,6 +118,12 @@ class LauncherBoundaryTest(unittest.TestCase):
             "STUB_TARGET",
             "STUB_SOURCE",
             "STUB_OPTIONS",
+            "STUB_STORE_PATH",
+            "STUB_STORE_FSTYPE",
+            "STUB_STORE_TARGET",
+            "STUB_STORE_SOURCE",
+            "STUB_MOUNT_PATH",
+            "STUB_MOUNT_SOURCE",
         ):
             env.pop(key, None)
         env.update(
@@ -118,6 +131,9 @@ class LauncherBoundaryTest(unittest.TestCase):
                 "PATH": f"{self.bin}{os.pathsep}{env['PATH']}",
                 "STUB_DOCKER_LOG": str(self.docker_log),
                 "STUB_FINDMNT_LOG": str(self.findmnt_log),
+                "STUB_STORE_PATH": str(self.store),
+                "STUB_MOUNT_PATH": str(self.mount),
+                "STUB_MOUNT_SOURCE": str(self.mount),
                 "MODEL_DIR": str(self.model),
                 "PLE_DIR": str(self.ple),
                 "HF_CACHE": str(self.hf),
@@ -278,6 +294,36 @@ class LauncherBoundaryTest(unittest.TestCase):
             "outside the dedicated mount",
             QWEN38_HICACHE_ENABLE="1",
             QWEN38_HICACHE_STORE=str(self.outside),
+        )
+
+    def test_store_equal_to_mount_fails_closed(self) -> None:
+        # The bind must be the private data child, never the mount root.
+        self.assert_fails(
+            "strict child",
+            QWEN38_HICACHE_ENABLE="1",
+            QWEN38_HICACHE_STORE=str(self.mount),
+        )
+
+    def test_nested_foreign_mount_fails_closed(self) -> None:
+        # A different filesystem mounted at the store path stays under the
+        # approved parent by path, so the store's own nearest mount is checked.
+        self.assert_fails(
+            "nested mount",
+            QWEN38_HICACHE_ENABLE="1",
+            STUB_STORE_TARGET=str(self.store),
+            STUB_STORE_FSTYPE="tmpfs",
+            STUB_STORE_SOURCE="tmpfs",
+        )
+
+    def test_nested_same_device_bind_mount_fails_closed(self) -> None:
+        # A bind mount of the same ext4 device is still a nested mount, not the
+        # validated dedicated mount, so it must not be bound at /storage.
+        self.assert_fails(
+            "nested mount",
+            QWEN38_HICACHE_ENABLE="1",
+            STUB_STORE_TARGET=str(self.store),
+            STUB_STORE_FSTYPE="ext4",
+            STUB_STORE_SOURCE=str(self.mount),
         )
 
     def test_unwritable_store_fails_closed(self) -> None:

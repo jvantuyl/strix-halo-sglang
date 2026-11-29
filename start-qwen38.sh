@@ -102,11 +102,14 @@
 #     disk-backed HiCache profile. It adds no flag, environment value or mount
 #     while 0, so the serving command is unchanged. When 1, the launcher
 #     requires the dedicated ext4 store mount from the runbook, binds only its
-#     data child at /storage and adds the audited buffer-only file-backend
-#     flags and store limits. It fails closed on a missing store, a non-ext4
-#     filesystem, the root/home filesystem, a read-only mount or an
-#     out-of-mount/writable store; it never creates or repairs the store. The
-#     image must be the `hicache-trial` build profile.
+#     canonical data child at /storage and adds the audited buffer-only
+#     file-backend flags and store limits. It fails closed on a missing store,
+#     a non-ext4 filesystem, the root/home filesystem, a read-only mount, a
+#     store that is not a strict child of that mount (including the mount root
+#     itself), a store whose own nearest mount target, fstype or backing source
+#     differs from the validated mount (a nested filesystem or bind mount), or
+#     an unwritable store; it never creates or repairs the store. The image
+#     must be the `hicache-trial` build profile.
 
 set -euo pipefail
 
@@ -259,13 +262,27 @@ if [ "$HICACHE_ENABLE" = "1" ]; then
     case ",$HC_MOUNT_OPTS," in
         *,ro,*) hicache_fail "the store mount is read-only" ;;
     esac
-    case "$HC_STORE_REAL/" in
-        "$HC_MOUNT_REAL"/*) ;;
-        *) hicache_fail "$HICACHE_STORE is outside the dedicated mount $HICACHE_MOUNT" ;;
+    case "$HC_STORE_REAL" in
+        "$HC_MOUNT_REAL"/?*) ;;
+        *) hicache_fail "$HICACHE_STORE must be a strict child of the dedicated mount $HICACHE_MOUNT (not the mount root or outside the dedicated mount)" ;;
     esac
+    # Validate the store's own filesystem, not just the configured parent: a
+    # nested mount (foreign filesystem or same-device bind) keeps the path
+    # under the approved mount while escaping its filesystem.
+    HC_STORE_TARGET="$(findmnt -n -o TARGET -T "$HICACHE_STORE" 2>/dev/null || true)"
+    HC_STORE_TYPE="$(findmnt -n -o FSTYPE -T "$HICACHE_STORE" 2>/dev/null || true)"
+    HC_STORE_SOURCE="$(findmnt -n -o SOURCE -T "$HICACHE_STORE" 2>/dev/null || true)"
+    [ -n "$HC_STORE_TARGET" ] && [ -n "$HC_STORE_TYPE" ] && [ -n "$HC_STORE_SOURCE" ] || \
+        hicache_fail "cannot determine the filesystem of store $HICACHE_STORE"
+    [ "$HC_STORE_TARGET" = "$HC_MOUNT_TARGET" ] || \
+        hicache_fail "store $HICACHE_STORE is on a nested mount '$HC_STORE_TARGET', not the dedicated mount '$HC_MOUNT_TARGET'"
+    [ "$HC_STORE_TYPE" = "$HC_MOUNT_TYPE" ] || \
+        hicache_fail "store $HICACHE_STORE is on fstype '$HC_STORE_TYPE', not the dedicated mount's '$HC_MOUNT_TYPE'"
+    [ "$HC_STORE_SOURCE" = "$HC_MOUNT_SOURCE" ] || \
+        hicache_fail "store $HICACHE_STORE is backed by '$HC_STORE_SOURCE', not the dedicated mount's '$HC_MOUNT_SOURCE'"
     [ -w "$HICACHE_STORE" ] || hicache_fail "store $HICACHE_STORE is not writable"
     HICACHE_ARGS=(
-        -v "$HICACHE_STORE:/storage"
+        -v "$HC_STORE_REAL:/storage"
         -e SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR=/storage
         -e "SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE=$HICACHE_FILE_MAX_SIZE"
         -e "SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE=$HICACHE_MIN_FREE_SPACE"
