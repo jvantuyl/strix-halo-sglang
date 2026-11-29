@@ -1526,16 +1526,172 @@ def test_fsched_eligibility() -> None:
     production_guard = (
         "and not self.enable_hierarchical_cache and not self.enable_hisparse"
     )
-    trial_guard = (
-        'hicache_host_memory_mode == "buffer_only"'
-        "\n                        and get_memory().hicache_storage_backend"
-    )
+    trial_guard = "and not _fsched_hicache_trial_allowed("
     check(
         "fsched guard is exactly one of the two profiles",
         (production_guard in source) != (trial_guard in source),
     )
+    check(
+        "the trial guard is not the bare buffer-only/file pair",
+        'and not (\n'
+        "                    self.enable_hierarchical_cache\n"
+        "                    and not (\n"
+        '                        get_memory().hicache_host_memory_mode == "buffer_only"'
+        not in source,
+    )
     if production_guard in source:
         check("production fsched guard untouched", True)
+
+
+def _load_fsched_hicache_guard(memory, spec, algorithm):
+    module = ast.parse((ROOT / "srt/managers/scheduler.py").read_text())
+    guards = [
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_fsched_hicache_trial_allowed"
+    ]
+    check("trial HiCache guard is one module-level predicate", len(guards) == 1)
+    env = {
+        "__name__": "scheduler_hicache_guard_under_test",
+        "get_memory": lambda: memory,
+        "get_spec": lambda: spec,
+        "SpeculativeAlgorithm": algorithm,
+    }
+    future = ast.parse("from __future__ import annotations").body
+    exec(
+        compile(
+            ast.Module(body=future + guards, type_ignores=[]),
+            "scheduler.py",
+            "exec",
+        ),
+        env,
+    )
+    return env["_fsched_hicache_trial_allowed"]
+
+
+def test_fsched_hicache_guard() -> None:
+    print("audited HiCache trial startup boundary:")
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    tree_module = types.ModuleType("sglang.srt.mem_cache.unified_radix_cache")
+
+    class UnifiedRadixCache:
+        pass
+
+    tree_module.UnifiedRadixCache = UnifiedRadixCache
+    sys.modules["sglang.srt.mem_cache.unified_radix_cache"] = tree_module
+
+    memory = types.SimpleNamespace(
+        hicache_host_memory_mode="buffer_only", hicache_storage_backend="file"
+    )
+    spec = types.SimpleNamespace(
+        speculative_num_steps=3,
+        speculative_eagle_topk=1,
+        speculative_num_draft_tokens=4,
+    )
+    allowed = _load_fsched_hicache_guard(memory, spec, SpeculativeAlgorithm)
+
+    def hf(*architectures):
+        return types.SimpleNamespace(architectures=list(architectures))
+
+    def draft(config):
+        # The spec worker exposes its own draft worker; the draft runner is
+        # what the MTP layer was loaded into.
+        return types.SimpleNamespace(
+            draft_worker=types.SimpleNamespace(
+                draft_runner=types.SimpleNamespace(
+                    model_config=types.SimpleNamespace(hf_config=config)
+                )
+            )
+        )
+
+    target = hf("Qwen4ExpForConditionalGeneration")
+    draft_ok = draft(hf("Qwen4ExpForCausalLMMTP"))
+    unified = UnifiedRadixCache()
+
+    def case(algo=SpeculativeAlgorithm.EAGLE, target_hf=target, draft_worker=draft_ok, tree=unified):
+        return allowed(algo, target_hf, draft_worker, tree)
+
+    check("the audited Qwen3.8 NEXTN + MTP draft configuration is accepted", case())
+    check(
+        "the raw NEXTN spelling resolves to the accepted EAGLE enum",
+        SpeculativeAlgorithm.from_string("nextn") == SpeculativeAlgorithm.EAGLE
+        and case(algo=SpeculativeAlgorithm.from_string("nextn")),
+    )
+
+    # Reject the MTP-off arm patch 64 allows fsched to serve, and every other
+    # speculation family that is not the resolved real EAGLE.
+    check("MTP off is rejected", not case(algo=SpeculativeAlgorithm.NONE, draft_worker=None))
+    check(
+        "the resolved algorithm alone must be EAGLE, draft runner or not",
+        not case(algo=SpeculativeAlgorithm.NONE),
+    )
+    check("a missing draft worker is rejected", not case(draft_worker=None))
+    check(
+        "EAGLE3 is rejected although is_eagle() is true",
+        SpeculativeAlgorithm.EAGLE3.is_eagle()
+        and not case(algo=SpeculativeAlgorithm.EAGLE3),
+    )
+    check(
+        "FROZEN_KV_MTP is rejected although is_eagle() is true",
+        SpeculativeAlgorithm.FROZEN_KV_MTP.is_eagle()
+        and not case(algo=SpeculativeAlgorithm.FROZEN_KV_MTP),
+    )
+    check("NGRAM is rejected", not case(algo=SpeculativeAlgorithm.NGRAM))
+
+    spec.speculative_num_steps = 2
+    check("a 2/1/4 schedule is rejected", not case())
+    spec.speculative_num_steps = 3
+    spec.speculative_eagle_topk = 2
+    check("a 3/2/4 schedule is rejected", not case())
+    spec.speculative_eagle_topk = 1
+    spec.speculative_num_draft_tokens = 3
+    check("a 3/1/3 schedule is rejected", not case())
+    spec.speculative_num_draft_tokens = 4
+
+    check(
+        "a wrong target architecture is rejected",
+        not case(target_hf=hf("Qwen3_5ForConditionalGeneration")),
+    )
+    check(
+        "a missing target architecture is rejected",
+        not case(target_hf=types.SimpleNamespace(architectures=None)),
+    )
+    check(
+        "the target architecture alone does not stand in for the draft",
+        not case(draft_worker=draft(hf("Qwen4ExpForConditionalGeneration"))),
+    )
+    check(
+        "a missing draft runner is rejected",
+        not case(draft_worker=types.SimpleNamespace(draft_worker=None)),
+    )
+    check(
+        "a draft without a loaded architecture is rejected",
+        not case(draft_worker=draft(types.SimpleNamespace(architectures=[]))),
+    )
+    check(
+        "a non-unified radix tree is rejected",
+        not case(tree=types.SimpleNamespace(disable=False)),
+    )
+
+    memory.hicache_host_memory_mode = "cache"
+    check("cached host memory mode is rejected", not case())
+    memory.hicache_host_memory_mode = "buffer_only"
+    memory.hicache_storage_backend = None
+    check("a non-file storage backend is rejected", not case())
+    memory.hicache_storage_backend = "file"
+    check("the restored audited configuration is accepted", case())
+
+    source = (ROOT / "srt/managers/scheduler.py").read_text()
+    check(
+        "fsched passes the resolved configuration to the trial guard",
+        "and not _fsched_hicache_trial_allowed(" in source
+        and "self.spec_algorithm,\n"
+        "                        self.model_config.hf_config,\n"
+        "                        self.draft_worker,\n"
+        "                        self.tree_cache," in source,
+    )
 
 
 def test_admission_charge() -> None:
@@ -1700,6 +1856,7 @@ def main() -> int:
         test_redundant_node_copy_ack()
         test_admission_pressure()
         test_fsched_eligibility()
+        test_fsched_hicache_guard()
         test_admission_charge()
         test_finished_protected_prefix()
     finally:

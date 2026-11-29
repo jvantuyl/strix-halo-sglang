@@ -33,22 +33,32 @@ pieces needed for a Mamba hybrid prefix were missing:
    decrements `rem_mamba_slots`. A continuing chunk already owns its slot, so
    its chunk path charges only an unconsumed host hit (normally zero), not the
    slot again.
-4. **Narrow fsched eligibility.** The guard is lifted only for the
-   `buffer_only` + `file` pair, and even there the auction sees only requests
-   without pending storage I/O whose recurrent reservation fits the
-   schedulable pool. Every waiting request is still polled with
-   `check_prefetch_progress` before that filter: the admission loop only
-   polls auction winners, so a probe belonging to a filtered-out request
-   would never retire and the request would never become eligible. Polling
-   finalizes I/O only; it gives no slot and moves no prefix estimate. An
-   auction with no eligible candidate does not call the planner at all
-   (an empty `Round` has no plan); the tick returns without a prefill and
-   retries after the probe or slot frees. A deferred candidate inside a
-   non-empty auction is skipped with `continue` (not `break`), so temporary
-   I/O or slot pressure never stalls unrelated runnable requests.
-   `defer_staged_admission` keeps the staged hold for a bounded number of
-   retries, charges nothing while deferred, then drops the hold, clears the
-   plan and every charged field, and recomputes from scratch.
+4. **Narrow fsched eligibility and the HiCache exception.** The guard is
+   lifted only for the audited configuration, not merely for the
+   `buffer_only` + `file` pair: the tree must be the unified radix cache, the
+   loaded target architecture must be `Qwen4ExpForConditionalGeneration`, the
+   actual draft runner's architecture must be `Qwen4ExpForCausalLMMTP`, and
+   the resolved algorithm must be real EAGLE with steps/top-k/draft-tokens
+   3/1/4. This boundary is needed because patch 64 lets fsched serve plain
+   decode, so the old pair check would have admitted an unaudited MTP-off
+   server into the buffer-only lifecycle. The check reads the loaded
+   architectures and the resolved enum, not paths, image tags, served names,
+   the raw `nextn` spelling (the pin canonicalizes it to EAGLE) or
+   `is_eagle()` (which also matches EAGLE3 and FROZEN_KV_MTP). Even inside the
+   audited configuration, the auction sees only requests without pending
+   storage I/O whose recurrent reservation fits the schedulable pool. Every
+   waiting request is still polled with `check_prefetch_progress` before that
+   filter: the admission loop only polls auction winners, so a probe
+   belonging to a filtered-out request would never retire and the request
+   would never become eligible. Polling finalizes I/O only; it gives no slot
+   and moves no prefix estimate. An auction with no eligible candidate does
+   not call the planner at all (an empty `Round` has no plan); the tick
+   returns without a prefill and retries after the probe or slot frees. A
+   deferred candidate inside a non-empty auction is skipped with `continue`
+   (not `break`), so temporary I/O or slot pressure never stalls unrelated
+   runnable requests. `defer_staged_admission` keeps the staged hold for a
+   bounded number of retries, charges nothing while deferred, then drops the
+   hold, clears the plan and every charged field, and recomputes from scratch.
 5. **Finish keeps the adopted prefix.** The first real write-through run left
    the file store empty. Tracing the scheduler process showed why: chunked
    prefill inserts the span and records it as `req.kv.cache_protected_len`,

@@ -16,22 +16,29 @@ import fsched
 
 def init_policy():
     src = managers / "scheduler.py"
-    cls = next(n for n in ast.parse(src.read_text()).body
+    module = ast.parse(src.read_text())
+    cls = next(n for n in module.body
                if isinstance(n, ast.ClassDef) and n.name == "Scheduler")
     method = next(f for f in cls.body if isinstance(f, ast.FunctionDef) and f.name == "init_schedule_policy")
-    # Patch 66 makes the HiCache arm read the installed host-memory mode; the
-    # production/default namespace keeps the guard closed.
-    get_memory = lambda: NS(
-        hicache_host_memory_mode="page_first", hicache_storage_backend=None
-    )
+    # Patch 66 makes the trial profile's HiCache arm read the installed
+    # host-memory mode and the audited model/spec configuration. Carry its
+    # module-level predicate into this namespace; the production tree has
+    # none, and the default memory namespace keeps the guard closed.
+    helpers = [n for n in module.body if isinstance(n, ast.FunctionDef)
+               and n.name == "_fsched_hicache_trial_allowed"]
+    get_memory = lambda: MEMORY
     ns = dict(SchedulePolicy=Mock(), get_memory=get_memory,
+              SpeculativeAlgorithm=NS(EAGLE=object()),
               get_parallel=lambda: NS(tp_size=1, pp_size=1, dp_size=1),
               get_disagg=lambda: NS(disaggregation_mode="null"),
               get_schedule=lambda: NS(enable_prefill_delayer=False),
               RecentPrefillBatchSizeTracker=Mock(), NewTokenRatioTracker=Mock(),
               envs=NS(SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE=Mock()))
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(src), "exec"), ns)
+    exec(compile(ast.Module(body=[method] + helpers, type_ignores=[]), str(src), "exec"), ns)
     return ns[method.name]
+
+
+MEMORY = NS(hicache_host_memory_mode="page_first", hicache_storage_backend=None)
 
 
 INIT = init_policy()
@@ -43,6 +50,8 @@ def boot(algo, steps=3, topk=1, draft=4, **overrides):
                    prefill_decode_interval=0, enable_priority_scheduling=False, enable_lora=False,
                    enable_hierarchical_cache=False, enable_hisparse=False, dllm_config=None,
                    enable_pdmux=False, tree_cache=NS(disable=False), page_size=64,
+                   model_config=NS(hf_config=NS(architectures=["Qwen4ExpForConditionalGeneration"])),
+                   draft_worker=None,
                    schedule_low_priority_values_first=False,
                    spec_algorithm=NS(is_eagle=lambda: algo == "NEXTN", is_none=lambda: algo is None))
     options.update(overrides)
@@ -71,6 +80,16 @@ class MtpOff(unittest.TestCase):
                        dict(enable_hierarchical_cache=True)]:
                 with self.subTest(algo=algo, kw=kw), self.assertRaises(ValueError):
                     boot(algo, **kw)
+
+    def test_hicache_trial_needs_the_audited_nextn_configuration(self):
+        if "_fsched_hicache_trial_allowed" not in INIT.__globals__:
+            self.skipTest("production profile has no trial HiCache exception")
+        # The buffer-only file exception must not reopen plain decode: the
+        # lifecycle was only qualified for real NEXTN with the exact target.
+        with patch.object(MEMORY, "hicache_host_memory_mode", "buffer_only"), \
+             patch.object(MEMORY, "hicache_storage_backend", "file"):
+            with self.assertRaises(ValueError):
+                boot(None, enable_hierarchical_cache=True)
 
     def test_pure_generation_is_one_step_not_a_verify(self):
         plain, nextn = boot(None), boot("NEXTN")

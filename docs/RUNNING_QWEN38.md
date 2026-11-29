@@ -144,7 +144,7 @@ part of the rollback.
 | [63](../patches/63-batch-heading-underline.md) | Underline the leading mixed, decode and prefill batch headings | Live. Existing field colors and structured events stay unchanged. `SGLANG_QWEN4_STATUS_COLOR=0` keeps headings plain. |
 | [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
 | [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
-| [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. `tests/check_hicache_disk.py` runs against the real file backend (101 checks). |
+| [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (124 checks). |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
@@ -180,6 +180,14 @@ Set `SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR` to a fresh empty directory for
 cold arms; it is the L3 file store, separate from the PLE table. The PLE
 table is mounted read-only through the tested readiness adapter; never
 chmod or rewrite it.
+
+The fsched HiCache exception is narrower than the flag pair: it starts only
+on the unified radix tree with the loaded
+`Qwen4ExpForConditionalGeneration` target, the actual
+`Qwen4ExpForCausalLMMTP` draft runner and resolved real NEXTN/EAGLE 3/1/4.
+Plain decode (MTP off) with these HiCache flags, another model, EAGLE3 or
+FROZEN_KV_MTP, and a non-unified tree all fail startup instead of entering
+the buffer-only lifecycle.
 
 With the private server running, the real-mode parity entry point sends the
 fixed 1,985-token fixture and checks cold A, cold B, then A with the device

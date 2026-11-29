@@ -22,7 +22,13 @@ without its side state invalid.  This patch:
   ack and retaining staged state on a deferred/failed admission;
 * narrows fsched eligibility to requests whose storage I/O is complete and
   whose recurrent reservation fits; every waiting request is still polled so
-  a deferred probe retires, and no auction runs when none is eligible.
+  a deferred probe retires, and no auction runs when none is eligible.  The
+  HiCache exception itself is limited to the audited configuration: the
+  unified radix tree, the loaded Qwen4ExpForConditionalGeneration target and
+  Qwen4ExpForCausalLMMTP draft runner, resolved real EAGLE/NEXTN 3/1/4,
+  `buffer_only` and the file backend.  Paths, image tags and served names are
+  not identities here, and `is_eagle()` is too broad (it also admits EAGLE3
+  and FROZEN_KV_MTP).
 
 Usage: python3 patch_hicache_disk.py [sglang-root]
 
@@ -74,6 +80,8 @@ def patch_production(root: Path) -> None:
         raise SystemExit(f"production fsched guard changed unexpectedly: {scheduler}")
     if "_fsched_staged_eligible" in sched or "_fsched_eligible_waiting" in sched:
         raise SystemExit(f"trial fsched exception leaked into production: {scheduler}")
+    if "_fsched_hicache_trial_allowed" in sched:
+        raise SystemExit(f"trial HiCache guard leaked into production: {scheduler}")
     print("hicache-disk: production profile guards intact; no trial changes applied")
 
 
@@ -870,7 +878,72 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
     )
 
     # ---- scheduler.py: narrow trial fsched exception ----
+    # The trial exception is not just "HiCache buffer_only + file": patch 64
+    # lets fsched run plain decode, so without a model/speculation boundary an
+    # unaudited MTP-off (or other-model, other-eagle, non-unified) server would
+    # enter a lifecycle that was only qualified for one configuration.
     scheduler = src / "managers/scheduler.py"
+    insert_before(
+        scheduler,
+        "class Scheduler(\n",
+        "def _fsched_hicache_trial_allowed(\n"
+        "    spec_algorithm,\n"
+        "    target_hf_config,\n"
+        "    draft_worker,\n"
+        "    tree_cache,\n"
+        ") -> bool:\n"
+        '    """Whether the audited HiCache trial may run under fsched.\n'
+        "\n"
+        "    Only the unified radix tree with the exact Qwen3.8 target and its\n"
+        "    loaded MTP draft at real EAGLE/NEXTN 3/1/4 is qualified for the\n"
+        "    buffer-only file lifecycle. The check reads the loaded target and\n"
+        "    draft architectures and the resolved algorithm: paths, image tags,\n"
+        "    served names and the raw ``nextn`` spelling are not identities here\n"
+        "    (the pin canonicalizes NEXTN to EAGLE), and ``is_eagle()`` also\n"
+        "    admits EAGLE3 and FROZEN_KV_MTP, which were never qualified.\n"
+        "    The draft architecture is read from the runner the spec worker\n"
+        "    actually loaded (``BaseSpecWorker.draft_worker`` -> ``draft_runner``),\n"
+        "    not from the target's config or the draft checkout's file.\n"
+        '    """\n'
+        "\n"
+        '    if get_memory().hicache_host_memory_mode != "buffer_only":\n'
+        "        return False\n"
+        '    if get_memory().hicache_storage_backend != "file":\n'
+        "        return False\n"
+        "    if spec_algorithm != SpeculativeAlgorithm.EAGLE:\n"
+        "        return False\n"
+        "    spec = get_spec()\n"
+        "    if (\n"
+        "        spec.speculative_num_steps != 3\n"
+        "        or spec.speculative_eagle_topk != 1\n"
+        "        or spec.speculative_num_draft_tokens != 4\n"
+        "    ):\n"
+        "        return False\n"
+        "\n"
+        "    def _first_architecture(config):\n"
+        '        architectures = getattr(config, "architectures", None) or ()\n'
+        "        return architectures[0] if architectures else None\n"
+        "\n"
+        "    if _first_architecture(target_hf_config) != (\n"
+        '        "Qwen4ExpForConditionalGeneration"\n'
+        "    ):\n"
+        "        return False\n"
+        "    draft = getattr(draft_worker, \"draft_worker\", draft_worker)\n"
+        "    draft_model_config = getattr(\n"
+        "        getattr(draft, \"draft_runner\", None), \"model_config\", None\n"
+        "    )\n"
+        "    if draft_model_config is None:\n"
+        "        return False\n"
+        "    if _first_architecture(draft_model_config.hf_config) != (\n"
+        '        "Qwen4ExpForCausalLMMTP"\n'
+        "    ):\n"
+        "        return False\n"
+        "    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache\n"
+        "\n"
+        "    return isinstance(tree_cache, UnifiedRadixCache)\n"
+        "\n"
+        "\n",
+    )
     patch_file(
         scheduler,
         (
@@ -879,9 +952,11 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
             "                and not self.enable_priority_scheduling and not self.enable_lora\n"
             "                and not (\n"
             "                    self.enable_hierarchical_cache\n"
-            "                    and not (\n"
-            "                        get_memory().hicache_host_memory_mode == \"buffer_only\"\n"
-            "                        and get_memory().hicache_storage_backend == \"file\"\n"
+            "                    and not _fsched_hicache_trial_allowed(\n"
+            "                        self.spec_algorithm,\n"
+            "                        self.model_config.hf_config,\n"
+            "                        self.draft_worker,\n"
+            "                        self.tree_cache,\n"
             "                    )\n"
             "                )\n"
             "                and not self.enable_hisparse\n",
