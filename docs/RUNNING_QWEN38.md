@@ -144,13 +144,59 @@ part of the rollback.
 | [63](../patches/63-batch-heading-underline.md) | Underline the leading mixed, decode and prefill batch headings | Live. Existing field colors and structured events stay unchanged. `SGLANG_QWEN4_STATUS_COLOR=0` keeps headings plain. |
 | [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
 | [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
-| [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. `tests/check_hicache_disk.py` runs against the real file backend (72 checks). |
+| [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. `tests/check_hicache_disk.py` runs against the real file backend (94 checks). |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
 Everything else (GDN, QSA prefill attention and indexer projections, the
 HyperConnection layers other than the mix, fused sigmoid-mul, n-gram hashing)
 is pure Triton upstream and runs unmodified.
+
+### HiCache trial: short parity entry point (M1)
+
+The disk HiCache work is opt-in and never part of the production image. Build
+the trial profile and run it only as a private container (`--network none`,
+loopback `127.0.0.1:18038`, exact target/draft/PLE/presharded/Q8 assets mounted
+read-only, private file cache on local disk):
+
+```sh
+docker build --build-arg SGLANG_BACKPORT_PROFILE=hicache-trial \
+    -t strix-halo-sglang:hicache-mission .
+```
+
+The trial serving shape adds these flags to the production NEXTN
+3/1/4 command:
+
+```text
+--enable-hierarchical-cache --hicache-host-memory-mode buffer_only
+--hicache-storage-backend file --hicache-size 3
+--hicache-write-policy write_through
+```
+
+`--hicache-size 3` is a 3 GB host staging pool, not a smaller device pool:
+`/server_info` must still report context 262,144 and effective KV 524,288.
+Set `SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR` to a fresh empty directory for
+cold arms; it is the L3 file store, separate from the PLE table. The PLE
+table is mounted read-only through the tested readiness adapter; never
+chmod or rewrite it.
+
+With the private server running, the real-mode parity entry point sends the
+fixed 1,985-token fixture and checks cold A, cold B, then A with the device
+cache resident:
+
+```sh
+HICACHE_TRIAL_CONTAINER=<trial-container> \
+    python3 tests/live_hicache_short_parity.py --out parity.json
+```
+
+All three arms must return the 24 greedy IDs whose compact JSON SHA-256 is
+`d278073d061aee2c8b340da75d11962b12f1894b436c04ee1bf6bd74aab0cdde`
+(the verified native reference), the cold arms zero cached tokens and the
+device arm `device:1984, host:0, storage:0`, each with positive
+`spec_verify_ct`. The script prints both raw ID lists and the first differing
+index on a mismatch; it does not retry to make a failure disappear. The CPU
+gate for the trial lifecycle is
+`TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk`.
 
 ## Prerequisites
 

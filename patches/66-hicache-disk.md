@@ -36,11 +36,19 @@ pieces needed for a Mamba hybrid prefix were missing:
 4. **Narrow fsched eligibility.** The guard is lifted only for the
    `buffer_only` + `file` pair, and even there the auction sees only requests
    without pending storage I/O whose recurrent reservation fits the
-   schedulable pool. A deferred candidate is skipped with `continue` (not
-   `break`), so temporary I/O or slot pressure never stalls unrelated runnable
-   requests. `defer_staged_admission` keeps the staged hold for a bounded
-   number of retries, charges nothing while deferred, then drops the hold,
-   clears the plan and every charged field, and recomputes from scratch.
+   schedulable pool. Every waiting request is still polled with
+   `check_prefetch_progress` before that filter: the admission loop only
+   polls auction winners, so a probe belonging to a filtered-out request
+   would never retire and the request would never become eligible. Polling
+   finalizes I/O only; it gives no slot and moves no prefix estimate. An
+   auction with no eligible candidate does not call the planner at all
+   (an empty `Round` has no plan); the tick returns without a prefill and
+   retries after the probe or slot frees. A deferred candidate inside a
+   non-empty auction is skipped with `continue` (not `break`), so temporary
+   I/O or slot pressure never stalls unrelated runnable requests.
+   `defer_staged_admission` keeps the staged hold for a bounded number of
+   retries, charges nothing while deferred, then drops the hold, clears the
+   plan and every charged field, and recomputes from scratch.
 
 The CPU gate is one command that replays both profiles:
 
@@ -66,7 +74,8 @@ publishing nothing and safely reusing the drained slots; recurrent pressure
 deferring without charge or reservation, bounded fallback, the one-time
 request-slot plus node-copy debit on a fresh staged hit, the redundant node
 copy freed only at the fill ack, and fsched eligibility/ownership including
-the continuing-chunk no-double-charge rule.
+probe polling for a deferred candidate, the empty-auction path, and the
+continuing-chunk no-double-charge rule.
 
 Not covered here: GPU numerics of the restored state, and multi-window
 streaming. Both stay on the milestone's GPU gate.

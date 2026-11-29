@@ -30,8 +30,10 @@ Covered here (VAL-SHORT-003 / VAL-SHORT-004):
   * copy ownership: a node copy the insert reports as already present is freed
     only at the fill ack, while a needed copy and the request slot survive;
   * fsched eligibility: pending I/O and oversized recurrent reservations skip
-    the auction while unrelated runnable candidates stay eligible, and a
-    continuing chunk keeps its already-owned slot without a re-charge.
+    the auction while unrelated runnable candidates stay eligible, deferred
+    probes are still polled (and rejoin when they finish), an all-deferred
+    queue runs no auction, and a continuing chunk keeps its already-owned
+    slot without a re-charge.
 """
 
 from __future__ import annotations
@@ -328,6 +330,7 @@ class FakeReq:
         self.full_untruncated_fill_ids = list(range(64))
         self.sampling_params = types.SimpleNamespace(max_new_tokens=4)
         self.retracted_stain = False
+        self.time_stats = types.SimpleNamespace(wait_queue_entry_time=0.0)
 
 
 class FakeMambaAllocator:
@@ -1355,7 +1358,11 @@ def test_admission_pressure() -> None:
 def _load_scheduler_methods():
     tree = ast.parse((ROOT / "srt/managers/scheduler.py").read_text())
     cls = next(n for n in tree.body if getattr(n, "name", None) == "Scheduler")
-    wanted = {"_fsched_staged_eligible", "_fsched_eligible_waiting"}
+    wanted = {
+        "_fsched_candidate_waiting",
+        "_fsched_staged_eligible",
+        "_fsched_eligible_waiting",
+    }
     cls.body = [n for n in cls.body if getattr(n, "name", None) in wanted]
     cls.bases = []
     cls.decorator_list = []
@@ -1375,9 +1382,17 @@ class _Eligibility:
         self.evictable = evictable
         self.pending = set(pending)
         self._supports = supports
+        self.polls = []
+        self.complete_on_poll = set()
 
     def has_ongoing_prefetch(self, handle):
         return handle in self.pending
+
+    def check_prefetch_progress(self, handle):
+        self.polls.append(handle)
+        if handle in self.complete_on_poll:
+            self.pending.discard(handle)
+        return handle not in self.pending
 
     def supports_mamba(self):
         return self._supports
@@ -1402,8 +1417,10 @@ class _Sched:
         self.req_to_token_pool = types.SimpleNamespace(
             mamba_allocator=_Alloc(eligible.available)
         )
+        self.waiting_queue = []
 
     # Bound after the methods are loaded from the patched scheduler source.
+    _fsched_candidate_waiting = None
     _fsched_staged_eligible = None
     _fsched_eligible_waiting = None
 
@@ -1411,6 +1428,7 @@ class _Sched:
 def test_fsched_eligibility() -> None:
     print("fsched eligibility/ownership:")
     Scheduler = _load_scheduler_methods()
+    _Sched._fsched_candidate_waiting = Scheduler._fsched_candidate_waiting
     _Sched._fsched_staged_eligible = Scheduler._fsched_staged_eligible
     _Sched._fsched_eligible_waiting = Scheduler._fsched_eligible_waiting
     req = FakeReq()
@@ -1456,6 +1474,35 @@ def test_fsched_eligibility() -> None:
         "an ineligible head does not stall unrelated candidates",
         Scheduler._fsched_eligible_waiting(sched, waiting) == [unrelated],
     )
+
+    # The admission loop only polls auction winners, so a request filtered out
+    # for pending I/O would never retire its probe. The candidate view polls
+    # every waiting request first, then applies eligibility.
+    other.mamba_host_hit_length = 0
+    eligible.available = 4
+    eligible.pending = {other.cache_request_handle}
+    eligible.polls.clear()
+    sched.waiting_queue = [other, unrelated]
+    check(
+        "a deferred storage probe is still polled",
+        Scheduler._fsched_candidate_waiting(sched) == [unrelated]
+        and other.cache_request_handle in eligible.polls,
+    )
+    eligible.complete_on_poll = {other.cache_request_handle}
+    check(
+        "a probe completed by the poll rejoins the same auction",
+        Scheduler._fsched_candidate_waiting(sched) == [other, unrelated],
+    )
+    eligible.complete_on_poll.clear()
+    eligible.pending = {
+        other.cache_request_handle,
+        unrelated.cache_request_handle,
+    }
+    check(
+        "an all-deferred queue has no auction plan to run",
+        Scheduler._fsched_candidate_waiting(sched) == [],
+    )
+
     check(
         "native path keeps the full queue when fsched is off",
         Scheduler._fsched_eligible_waiting(_Sched(eligible, fsched=False), waiting)
@@ -1466,6 +1513,9 @@ def test_fsched_eligibility() -> None:
     check(
         "scheduler wiring: trial fsched guard, eligibility filter, staged continue",
         'hicache_host_memory_mode == "buffer_only"' in source
+        and "self._fsched_candidate_waiting()" in source
+        and "if not fifo and self.chunked_req is None" in source
+        and "check_prefetch_progress(" in source
         and "self._fsched_eligible_waiting(" in source
         and "staged_defer" in source
         and "and buffer_pipeline is not None" in source,

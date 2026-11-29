@@ -21,7 +21,8 @@ without its side state invalid.  This patch:
   upstream ownership/ack ordering, freeing redundant copies only at the H2D
   ack and retaining staged state on a deferred/failed admission;
 * narrows fsched eligibility to requests whose storage I/O is complete and
-  whose recurrent reservation fits, without touching their cache estimate.
+  whose recurrent reservation fits; every waiting request is still polled so
+  a deferred probe retires, and no auction runs when none is eligible.
 
 Usage: python3 patch_hicache_disk.py [sglang-root]
 
@@ -840,12 +841,13 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
             "                slots = self.get_num_allocatable_reqs(running_bs, running_batch=running_batch)\n"
             "                name, candidate_queue, fsched_chunk_limit = self.fsched.plan(\n"
             "                    fifo, self.chunked_req, running_batch.reqs, slots)\n",
-            "                fifo = self._fsched_eligible_waiting(\n"
-            "                    sorted(\n"
-            "                        self.waiting_queue,\n"
-            "                        key=lambda r: r.time_stats.wait_queue_entry_time,\n"
-            "                    )\n"
-            "                )\n"
+            "                fifo = self._fsched_candidate_waiting()\n"
+            "                if not fifo and self.chunked_req is None:\n"
+            "                    # Every waiting request is temporarily ineligible (a\n"
+            "                    # storage probe or recurrent pressure). There is no\n"
+            "                    # auction to run; retry next tick with no slot taken\n"
+            "                    # and no prefix estimate advanced.\n"
+            "                    return None, running_batch\n"
             "                slots = self.get_num_allocatable_reqs(running_bs, running_batch=running_batch)\n"
             "                name, candidate_queue, fsched_chunk_limit = self.fsched.plan(\n"
             "                    fifo, self.chunked_req, running_batch.reqs, slots)\n",
@@ -881,6 +883,27 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
         ),
         (
             "    def retire_unadmitted_request(self, req: Req) -> None:\n",
+            "    def _fsched_candidate_waiting(self):\n"
+            '        """Poll storage progress, then return the auction-eligible FIFO.\n'
+            "\n"
+            "        A request whose L3 probe is still in flight must stay out of the\n"
+            "        auction, but it must still be polled: check_prefetch_progress is\n"
+            "        what retires the in-flight operation, and the admission loop only\n"
+            "        polls auction winners. Polling finalizes I/O only; it gives no\n"
+            "        runnable slot, charges no KV, and leaves the prefix estimate as\n"
+            "        the request reported it.\n"
+            '        """\n'
+            "        waiting = sorted(\n"
+            "            self.waiting_queue,\n"
+            "            key=lambda r: r.time_stats.wait_queue_entry_time,\n"
+            "        )\n"
+            "        if self.enable_hicache_storage:\n"
+            "            for req in waiting:\n"
+            "                self.tree_cache.check_prefetch_progress(\n"
+            "                    req.cache_request_handle\n"
+            "                )\n"
+            "        return self._fsched_eligible_waiting(waiting)\n"
+            "\n"
             "    def _fsched_staged_eligible(self, req: Req) -> bool:\n"
             '        """Narrow fsched eligibility for the audited buffer-only trial.\n'
             "\n"
