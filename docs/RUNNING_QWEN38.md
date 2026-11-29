@@ -233,6 +233,70 @@ Plain decode (MTP off) with these HiCache flags, another model, EAGLE3 or
 FROZEN_KV_MTP, and a non-unified tree all fail startup instead of entering
 the buffer-only lifecycle.
 
+### HiCache: production launcher opt-in (default off)
+
+`start-qwen38.sh` carries the on-host wiring for the separately approved
+production rollout. It is inert unless `QWEN38_HICACHE_ENABLE=1`: with the
+switch unset or `0`, nothing is mounted, no HiCache flag or environment value
+is added, and the serving command is the same as before. The image must be a
+`hicache-trial` profile build; `strix-halo-sglang:dev` keeps the production
+guards and refuses these flags.
+
+When enabled, the launcher verifies the store before Docker runs and exits
+nonzero, without creating or repairing anything, unless all of these hold:
+
+- `QWEN38_HICACHE_MOUNT` is itself an ext4 mount point (not a directory on
+  `/` or the `$HOME` filesystem) and is mounted read-write;
+- `QWEN38_HICACHE_STORE` exists inside that mount and is writable;
+- `QWEN38_HICACHE_ENABLE` is exactly `0` or `1`.
+
+Only the store child is bound at `/storage`. The opt-in adds the audited
+buffer-only file-backend shape (`--enable-hierarchical-cache
+--hicache-host-memory-mode buffer_only --hicache-storage-backend file
+--hicache-write-policy write_through --hicache-size 0 --hicache-ratio 0.003
+--enable-metrics`) and the approved limits through the container environment:
+a 9 GiB logical file cap, a 512 MiB filesystem free-space watermark, a 0.9
+eviction ratio and a 512 MiB aggregate pinned staging cap. The context, full
+device pool, scheduler flags, parsers and every other production setting come
+from the existing environment files and are not touched.
+
+| variable | default | purpose |
+| --- | --- | --- |
+| `QWEN38_HICACHE_ENABLE` | `0` | explicit opt-in |
+| `QWEN38_HICACHE_MOUNT` | `$HOME/.local/share/qwen38-hicache/mnt` | dedicated ext4 mount point |
+| `QWEN38_HICACHE_STORE` | `$QWEN38_HICACHE_MOUNT/data` | host store bound at `/storage` |
+| `QWEN38_HICACHE_STAGING_BUDGET_BYTES` | `536870912` | aggregate pinned HiCache staging cap |
+| `QWEN38_HICACHE_FILE_MAX_SIZE` | `9663676416` | file-backend logical cap (9 GiB) |
+| `QWEN38_HICACHE_MIN_FREE_SPACE` | `536870912` | file-backend free-space watermark |
+| `QWEN38_HICACHE_EVICTION_RATIO` | `0.9` | file-backend eviction ratio |
+| `QWEN38_HICACHE_HOST_SIZE` / `_RATIO` | `0` / `0.003` | small host pools; device pool unchanged |
+
+The approved store is a fresh 12 GiB preallocated loop-backed ext4 image under
+`/home/llm/.local/share/qwen38-hicache/`, mounted persistently with
+`nodev,nosuid,noexec,nodiscard`; it is not a tmpfs, not `/opt/llm`, and not a
+plain directory on the `/home` filesystem. Provision it before enabling the
+switch: a missing or non-ext4 store fails the start instead of falling back to
+a shared filesystem.
+
+Systemd applies `EnvironmentFile=` entries and drop-ins in lexical order, so
+read the effective set rather than the base env alone:
+
+- `96-fsched57.conf` is the effective scheduler source, with
+  `--schedule-policy fsched --chunked-prefill-size 2048 --enable-mixed-chunk
+  --prefill-decode-interval 0` in `QWEN38_EXTRA_ARGS`;
+- `99-release65.conf` overrides the image and heartbeat after it;
+- a final site-local drop-in ordered after `99-release65.conf` (for example
+  `99-hicache-optin.conf`) should set only
+  `SGLANG_IMAGE=strix-halo-sglang:hicache-trial-...` and
+  `QWEN38_HICACHE_ENABLE=1` (plus the mount/store when not using the
+  defaults). Never rewrite `QWEN38_EXTRA_ARGS` or the scheduler knobs.
+
+Verify the ordering with
+`systemctl --user show qwen38-sglang.service -p EnvironmentFiles -p DropInPaths`
+and the resolved values with `systemctl --user show ... -p Environment`.
+`tests/check_qwen_hicache_launcher.py` exercises the default, positive and
+fail-closed boundaries with stubbed Docker/findmnt, without a GPU or service.
+
 ### HiCache trial: retained on-host launcher and operator sequence
 
 The launcher, read-only PLE adapter and readiness check from the M3 run are

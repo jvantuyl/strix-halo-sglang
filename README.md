@@ -60,6 +60,13 @@ device KV pool, with `--schedule-policy fsched`, real NEXTN 3/1/4,
 `--hicache-host-memory-mode buffer_only`, `--hicache-storage-backend file` and
 `SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912`.
 
+The production launcher (`start-qwen38.sh`) exposes the same shape behind an
+explicit, default-off `QWEN38_HICACHE_ENABLE=1` switch for the separately
+approved deployment: with the switch unset the serving command is unchanged,
+and with it set the launcher refuses to start unless the store is the
+dedicated ext4 mount and binds only that mount's data child at `/storage`.
+See [the runbook](docs/RUNNING_QWEN38.md#hicache-production-launcher-opt-in-default-off).
+
 Validation entry points:
 
 ```bash

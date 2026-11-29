@@ -98,6 +98,15 @@
 #     an interrupted one; other subfolders are only reported, never removed
 #     (they may serve another deployment), so prune them by hand to get the
 #     disk back. Keep it on local NVMe next to $PLE_DIR.
+#   - QWEN38_HICACHE_ENABLE (off by default): explicit opt-in for the
+#     disk-backed HiCache profile. It adds no flag, environment value or mount
+#     while 0, so the serving command is unchanged. When 1, the launcher
+#     requires the dedicated ext4 store mount from the runbook, binds only its
+#     data child at /storage and adds the audited buffer-only file-backend
+#     flags and store limits. It fails closed on a missing store, a non-ext4
+#     filesystem, the root/home filesystem, a read-only mount or an
+#     out-of-mount/writable store; it never creates or repairs the store. The
+#     image must be the `hicache-trial` build profile.
 
 set -euo pipefail
 
@@ -138,6 +147,18 @@ PRESHARDED_DIR="${QWEN38_PRESHARDED_DIR:-}"
 # weights are post-processed; patches 1-33 all produce the v1 layout.
 PRESHARDED_VERSION="${QWEN38_PRESHARDED_VERSION:-1}"
 PRESHARDED_DRAFT_VERSION="${QWEN38_PRESHARDED_DRAFT_VERSION:-$PRESHARDED_VERSION}"
+# Disk-backed HiCache (explicit opt-in, default off; see the header). The store
+# must be its own ext4 mount, not the root or $HOME filesystem. The values are
+# the audited buffer-only serving shape and the approved store/staging limits.
+HICACHE_ENABLE="${QWEN38_HICACHE_ENABLE:-0}"
+HICACHE_MOUNT="${QWEN38_HICACHE_MOUNT:-$HOME/.local/share/qwen38-hicache/mnt}"
+HICACHE_STORE="${QWEN38_HICACHE_STORE:-$HICACHE_MOUNT/data}"
+HICACHE_HOST_SIZE="${QWEN38_HICACHE_HOST_SIZE:-0}"           # GB; 0 = ratio sizing
+HICACHE_HOST_RATIO="${QWEN38_HICACHE_HOST_RATIO:-0.003}"     # tiny host pools
+HICACHE_STAGING_BUDGET_BYTES="${QWEN38_HICACHE_STAGING_BUDGET_BYTES:-536870912}"
+HICACHE_FILE_MAX_SIZE="${QWEN38_HICACHE_FILE_MAX_SIZE:-9663676416}"  # 9 GiB
+HICACHE_MIN_FREE_SPACE="${QWEN38_HICACHE_MIN_FREE_SPACE:-536870912}"  # 512 MiB
+HICACHE_EVICTION_RATIO="${QWEN38_HICACHE_EVICTION_RATIO:-0.9}"
 # QWEN38_VISION=0 skips the vision tower (~0.9 GB of weights, text-only API).
 MODEL_OVERRIDE='{}'
 if [ "${QWEN38_VISION:-1}" = "0" ]; then
@@ -202,6 +223,66 @@ if [ -n "$PRESHARDED_DIR" ]; then
     PRESHARDED_FLAGS=(--load-format presharded
         --model-loader-extra-config '{"presharded_path": "/presharded/target", "draft_presharded_path": "/presharded/draft", "max_file_bytes": 1073741824, "hash_num_threads": 4}')
 fi
+hicache_fail() {
+    echo "QWEN38_HICACHE_ENABLE=1: $*" >&2
+    echo "Set QWEN38_HICACHE_ENABLE=0 to serve without HiCache; see docs/RUNNING_QWEN38.md" >&2
+    exit 1
+}
+
+HICACHE_ARGS=()
+HICACHE_FLAGS=()
+if [ "$HICACHE_ENABLE" != "0" ] && [ "$HICACHE_ENABLE" != "1" ]; then
+    echo "QWEN38_HICACHE_ENABLE must be 0 or 1 (got '$HICACHE_ENABLE')" >&2
+    exit 1
+fi
+if [ "$HICACHE_ENABLE" = "1" ]; then
+    [ -d "$HICACHE_MOUNT" ] || hicache_fail "missing mount point $HICACHE_MOUNT"
+    [ -d "$HICACHE_STORE" ] || hicache_fail "missing store $HICACHE_STORE"
+    command -v findmnt >/dev/null 2>&1 || hicache_fail "findmnt is required to verify the store mount"
+    HC_MOUNT_TARGET="$(findmnt -n -o TARGET -T "$HICACHE_MOUNT" 2>/dev/null || true)"
+    HC_MOUNT_TYPE="$(findmnt -n -o FSTYPE -T "$HICACHE_MOUNT" 2>/dev/null || true)"
+    HC_MOUNT_OPTS="$(findmnt -n -o OPTIONS -T "$HICACHE_MOUNT" 2>/dev/null || true)"
+    HC_MOUNT_SOURCE="$(findmnt -n -o SOURCE -T "$HICACHE_MOUNT" 2>/dev/null || true)"
+    HC_HOME_TARGET="$(findmnt -n -o TARGET -T "$HOME" 2>/dev/null || true)"
+    HC_HOME_SOURCE="$(findmnt -n -o SOURCE -T "$HOME" 2>/dev/null || true)"
+    HC_MOUNT_REAL="$(realpath -e "$HICACHE_MOUNT" 2>/dev/null || true)"
+    HC_STORE_REAL="$(realpath -e "$HICACHE_STORE" 2>/dev/null || true)"
+    [ "$HC_MOUNT_TYPE" = "ext4" ] || \
+        hicache_fail "$HICACHE_MOUNT is not an ext4 mount (fstype '${HC_MOUNT_TYPE:-unknown}')"
+    [ -n "$HC_MOUNT_TARGET" ] && [ "$HC_MOUNT_TARGET" = "$HC_MOUNT_REAL" ] || \
+        hicache_fail "$HICACHE_MOUNT is not its own mount point (mount target '$HC_MOUNT_TARGET')"
+    [ "$HC_MOUNT_TARGET" != "/" ] || hicache_fail "the store mount is the root filesystem"
+    [ "$HC_MOUNT_TARGET" != "$HC_HOME_TARGET" ] || \
+        hicache_fail "the store mount is the same filesystem as \$HOME ($HC_HOME_TARGET)"
+    [ -n "$HC_MOUNT_SOURCE" ] && [ "$HC_MOUNT_SOURCE" != "$HC_HOME_SOURCE" ] || \
+        hicache_fail "the store mount shares \$HOME's backing device (${HC_MOUNT_SOURCE:-unknown})"
+    case ",$HC_MOUNT_OPTS," in
+        *,ro,*) hicache_fail "the store mount is read-only" ;;
+    esac
+    case "$HC_STORE_REAL/" in
+        "$HC_MOUNT_REAL"/*) ;;
+        *) hicache_fail "$HICACHE_STORE is outside the dedicated mount $HICACHE_MOUNT" ;;
+    esac
+    [ -w "$HICACHE_STORE" ] || hicache_fail "store $HICACHE_STORE is not writable"
+    HICACHE_ARGS=(
+        -v "$HICACHE_STORE:/storage"
+        -e SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR=/storage
+        -e "SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE=$HICACHE_FILE_MAX_SIZE"
+        -e "SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE=$HICACHE_MIN_FREE_SPACE"
+        -e "SGLANG_HICACHE_FILE_BACKEND_EVICTION_RATIO=$HICACHE_EVICTION_RATIO"
+        -e "SGLANG_HICACHE_STAGING_BUDGET_BYTES=$HICACHE_STAGING_BUDGET_BYTES"
+    )
+    HICACHE_FLAGS=(
+        --enable-hierarchical-cache
+        --hicache-host-memory-mode buffer_only
+        --hicache-storage-backend file
+        --hicache-write-policy write_through
+        --hicache-size "$HICACHE_HOST_SIZE"
+        --hicache-ratio "$HICACHE_HOST_RATIO"
+        --enable-metrics
+    )
+fi
+
 # Extra `docker run` arguments (word-split), e.g. -e VAR=1 for engine env knobs.
 read -r -a DOCKER_ARGS <<< "${SGLANG_DOCKER_ARGS:-}"
 
@@ -236,6 +317,7 @@ docker run --name "$NAME" \
     "${MOE_ARGS[@]}" \
     "${TEMPLATE_ARGS[@]}" \
     "${PRESHARDED_ARGS[@]}" \
+    "${HICACHE_ARGS[@]}" \
     -e HF_TOKEN="${HF_TOKEN:-}" \
     -e PYTORCH_TUNABLEOP_TUNING="$TUNABLEOP_TUNING" \
     -e PYTORCH_CUDA_ALLOC_CONF="$ALLOC_CONF" \
@@ -270,6 +352,7 @@ docker run --name "$NAME" \
         "${STRICT_THINKING_FLAGS[@]}" \
         "${TEMPLATE_KWARGS[@]}" \
         "${PRESHARDED_FLAGS[@]}" \
+        "${HICACHE_FLAGS[@]}" \
         "$@" &
 RUN_PID=$!
 STOP_REQUESTED=0
