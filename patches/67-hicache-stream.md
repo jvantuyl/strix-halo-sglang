@@ -109,6 +109,34 @@ windowed path for spans that do not:
    This removes the `STORAGE_BATCH_SIZE` pinned dummy batch in
    `_generic_page_get` and the per-page pinned dummy the file backend
    allocated for target/draft KV, QSA and Mamba sidecars outside the ledger.
+7. **Corrections the live 96k run forced.** Each one showed up as a real
+   failure on the private trial, not as a review note:
+   (a) the restore has to build the *hybrid* prefetch operation
+   (`type(info.operation)`), not the base `PrefetchOperation`, or the recurrent
+   and sidecar fields it is carried with are lost;
+   (b) sidecars whose indices come from another pool (`indices_from_pool=KV`,
+   i.e. the QSA indexer rows) are *not* device-owned auxiliary slots: only
+   transfers with no source pool are recorded in `state.aux_device`, and both
+   release helpers free only device-owned indices, skipping a pool without
+   `free` with a warning instead of raising (`QSATokenToKVPool` has no `free`,
+   which used to abort every streamed restore);
+   (c) a window whose D2H cannot start because every staging slot is busy now
+   *defers* — it releases its lease but keeps the group, the source pin and the
+   pending beliefs — and `flush_pending_writes` retries the head next tick
+   instead of finishing the group as a `staging` failure; a second
+   `_launch_streamed_backup` for the same request reuses the live group rather
+   than creating a duplicate;
+   (d) a restore window queues its H2D into the cache controller and then kicks
+   it (`ready_to_load_host_cache()`, falling back to `start_loading()`): the
+   scheduler only kicks that queue when it forms a batch, and a request waiting
+   on its own prefetch never does, so without the kick the restore sat in phase
+   `load` until the client's 900 s timeout;
+   (e) an aborted stream marks the fetched prefix released, so a late window
+   ack releases only the tail instead of freeing the prefix twice.
+   Diagnostics the trial needed are kept: the restore plan (tokens, pages,
+   window, aux pages, matched tokens, query hit), one line per submitted and
+   copied window, a throttled deferral count, and a throttled state dump with
+   the phase, inflight window, staging occupancy and prefetch-ack depth.
 
 The CPU gate is the existing two-profile replay:
 
@@ -117,7 +145,7 @@ TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk
 ```
 
 Its trial replay now runs both focused files, `tests/check_hicache_disk.py`
-(124 checks, patch 66) and `tests/check_hicache_stream.py` (159 checks, this
+(124 checks, patch 66) and `tests/check_hicache_stream.py` (165 checks, this
 patch). The stream test drives a real `HiCacheFile` store in a temporary
 directory and loads the patched modules by path, so it needs no GPU and no
 SGLang runtime. It covers: a three-window write (one D2H/storage write/free
@@ -127,7 +155,8 @@ single-window write, staging drained), a three-window restore (one fetch per
 window, one load per window plus the aux-only final copy, no publication or
 credit before the last copy, plan carrying the full span and the recurrent
 slot, per-window KV and indexer bytes, recurrent value, lease peak equal to
-one window plus the slot, everything drained), the budget (pinned backing over
+one window plus the slot, one cache-controller H2D kick per window while the
+request is still queued, everything drained), the budget (pinned backing over
 all pools including idle and recurrent, lease high-water, refused over-budget
 leases, a backing limit that refuses construction, a full budget that drops
 the write), pre-pin accounting (the shared rounded-capacity formula, the exact
@@ -148,14 +177,33 @@ windows freed, retry restores and credits), a deleted recurrent file (the
 compound restore fails `aux_missing` with no KV-only false hit, everything
 drains, the retry restores KV and the recurrent slot together), a partial KV
 window (nothing published, zero credit, drained, retry restores, only
-completed windows counted), a short arena between windows (the next window
-defers without settling, holding no lease, and the deferral restarts exactly
-the missing window), an abort while a window read is in flight (nothing
+completed windows counted), a write window that cannot allocate a staging
+slot (the group, queue head, source pin and pending beliefs stay put and every
+window is stored once the arena frees), a short arena between windows (the next
+window defers without settling, holding no lease, and the deferral restarts
+exactly the missing window), an abort while a window read is in flight (nothing
 published, lease and occupied span returned, the late ack draining exactly
 once, the retry reusing the same slots), the pre-pin wiring order in the
 assembler, and the stats/Prometheus readback.
 
-Not covered here: GPU numerics of the restored windows, the real 96k
-streaming qualification (the next milestone feature), and SWA-only read
+Live qualification (2026-11-29, private `hicache-trial` container, full
+524,288-token device pool, `--hicache-size 0 --hicache-ratio 0.003`,
+`SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912`, fresh empty store): the
+96,000-token cold run wrote 3,049 files (1,500 KV, 49 recurrent, 1,500 indexer;
+4,249,768,720 B) through 96 write windows, `/flush_cache` left every file in
+place, and the storage-only follow-up restored through 62 read windows in
+4.8 s with the same 24 IDs and 12 NEXTN verifications. Pinned peak stayed at
+81,649,680 B and the lease high-water at 79,466,512 B, both under the cap;
+post-drain host usage, leases and refusals were zero. The restored token count
+is 95,232, the deepest recurrent checkpoint the pipeline can name for that
+prompt: recurrent states are donated at prefill extend ends, fsched pins
+`chunked-prefill-size 2048` and NEXTN reserves a page, so extends end on
+1,984-token boundaries and the 95,936-token page-aligned span
+(`page_align(96,000 - 1)`) has no checkpoint. Forcing one is worse than
+missing it: a truncated re-send stores a checkpoint whose recurrent state is
+one page deeper than its key, and the next restore returns degenerate,
+non-matching IDs (measured, then removed).
+
+Not covered here: GPU numerics of the restored windows and SWA-only read
 windows (the trial target is a FULL+recurrent hybrid; the window path reuses
 the component staging untouched).

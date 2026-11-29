@@ -17,15 +17,19 @@ Covered here (VAL-STREAM-003 / VAL-STREAM-004):
     storage ack (recurrent state only with the tail), releases the source pin
     once and produces byte-identical files to the single-window write;
   * restore: a three-page hit against a one-page arena restores three KV
-    windows plus their QSA/draft sidecars and one recurrent state, publishes
-    with one insert after the last window copy and credits only at the final
-    fill ack;
+    windows plus their QSA/draft sidecars and one recurrent state, submits
+    each window's H2D while the request is still queued on its prefetch,
+    publishes with one insert after the last window copy and credits only at
+    the final fill ack;
   * budget: the aggregate limit counts every unique host backing (idle,
     auxiliary, recurrent), refuses over-budget backing and leases, and the
     high-water readback tracks both directions;
   * incomplete write: a final storage batch the backend did not store keeps
     that window's KV belief and the recurrent state unpublished, leaves the
     earlier windows published, and frees staging, pin and lease;
+  * short write arena: a window whose staging is still held defers with its
+    group, queue head and source pin intact, holds no lease, and stores every
+    window once the arena frees;
   * missing component: a deleted sidecar file fails the restore at that
     window, publishes and credits nothing, drains every lease and slot, and
     the same slots restore successfully on retry;
@@ -398,6 +402,70 @@ def test_windowed_write() -> None:
     )
 
 
+def test_deferred_write_window() -> None:
+    print("streamed write with the arena held by another transfer:")
+    env = base.make_pipeline(kv_pages=1)
+    pipeline = env.pipeline
+    budget = pipeline.staging_budget
+    kv_host = env.pools[PoolName.KV].host_pool
+    pipeline.enqueue_backup_intent(NODE_ID)
+    intent = pipeline.pending_write_queue[0]
+    # Everything this window would stage is already held: the launch must
+    # yield the head instead of dropping a span that can still be stored.
+    held = kv_host.alloc(PAGE_SIZE)
+    pipeline.flush_pending_writes()
+    check(
+        "a short arena defers the write instead of aborting the group",
+        list(pipeline.streamed_backups) == [NODE_ID]
+        and list(pipeline.pending_write_queue) == [intent]
+        and not pipeline.ongoing_write_through
+        and not pipeline.ongoing_backup,
+        f"groups={list(pipeline.streamed_backups)}",
+    )
+    check(
+        "the deferred write holds no lease or staging",
+        budget.leased_bytes == 0 and pipeline.write_staged_tokens_ == 0,
+        f"leased={budget.leased_bytes} staged={pipeline.write_staged_tokens_}",
+    )
+    check(
+        "the deferred write keeps its source pin",
+        env.cache.inc_lock_calls == 1 and env.cache.dec_lock_calls == 0,
+        f"inc={env.cache.inc_lock_calls} dec={env.cache.dec_lock_calls}",
+    )
+    kv_host.free(held)
+    for _ in range(64):
+        pipeline.flush_pending_writes()
+        while pipeline.ongoing_write_through:
+            ack = next(iter(pipeline.ongoing_write_through))
+            pipeline.finish_backup_ack(ack)
+        if pipeline.ongoing_backup:
+            op = next(iter(pipeline.ongoing_backup))
+            pipeline.finish_storage_write_ack(
+                op, env.controller.storage_completed.get(op)
+            )
+            continue
+        if not pipeline.streamed_backups:
+            break
+    else:
+        raise AssertionError("deferred streamed write did not drain")
+    check(
+        "the deferred write stores every window after the arena frees",
+        len(env.controller.storage_ops) == NUM_PAGES
+        and budget.windows_write == NUM_PAGES
+        and not pipeline.pending_write_queue
+        and pipeline.write_staged_tokens_ == 0,
+        f"windows={budget.windows_write}",
+    )
+    check(
+        "the deferred write releases staging, pin and lease once",
+        kv_host.available_size() == kv_host.size
+        and budget.leased_bytes == 0
+        and env.cache.inc_lock_calls == 1
+        and env.cache.dec_lock_calls == 1,
+        f"free={kv_host.available_size()}",
+    )
+
+
 def _stream_env(kv_pages=1):
     env = base.make_pipeline(kv_pages=kv_pages)
     io = _wire_stream_env(env)
@@ -481,8 +549,17 @@ def test_windowed_restore() -> None:
     handle = req.cache_request_handle
     op, _ = _restore_operation(handle, _mamba_transfer())
     info = _restore_info(handle, op, op.pool_transfers[0])
+    kicks = []
+    # The scheduler only kicks H2D when it forms a batch; a request still
+    # queued on its own prefetch must submit each window itself.
+    env.cache.ready_to_load_host_cache = lambda: kicks.append(1)
     submitted = drive_restore(env, req, op, info)
     check("streamed restore submitted", submitted is True)
+    check(
+        "every window's H2D is submitted while the request is still queued",
+        len(kicks) == NUM_PAGES,
+        f"kicks={len(kicks)}",
+    )
     check(
         "one fetch per window",
         len(io.ops) == NUM_PAGES,
@@ -1965,6 +2042,7 @@ def test_prepin_wiring() -> None:
 def main() -> int:
     try:
         test_windowed_write()
+        test_deferred_write_window()
         test_failed_write_batch()
         test_windowed_restore()
         test_budget_accounting()

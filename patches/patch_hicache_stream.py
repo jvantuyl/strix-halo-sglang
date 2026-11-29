@@ -535,6 +535,10 @@ class _StreamedRestore(msgspec.Struct):
     # The previous window's H2D completed but the next window's staging did
     # not fit yet; the next progress tick retries it instead of settling.
     deferred: bool = False
+    # Consecutive deferred progress ticks (throttles the retry diagnostic).
+    deferred_ticks: int = 0
+    # Progress ticks seen by this state (throttles the stall diagnostic).
+    ticks: int = 0
 
 
 class _AnchorLock(msgspec.Struct):'''
@@ -687,6 +691,12 @@ FLUSH_NEW = """            device_value, comp_xfers = self._cache.tree_core.buil
                 # A streamed intent was sized (window + aux tail) at
                 # admission; its later windows launch from their acks.
                 if not self._launch_streamed_backup(intent, device_value, comp_xfers):
+                    if snapshot.node_id not in self.streamed_backups:
+                        # The group finished unsuccessfully (an unstageable
+                        # window, not temporary contention): drop this head
+                        # instead of retrying an intent that can never stage.
+                        self.pending_write_queue.popleft()
+                        continue
                     break
                 self.pending_write_queue.popleft()
                 continue
@@ -851,12 +861,18 @@ WRITE_METHODS = '''    # ---- streamed backup (intent larger than the write wind
         device_value: torch.Tensor,
         comp_xfers: dict[ComponentType, list[PoolTransfer]],
     ) -> bool:
-        """Start the batch chain for an admitted oversize intent."""
+        """Start (or resume) the batch chain for an admitted oversize intent."""
         cache = self._cache
         snapshot = intent.snapshot
         page = cache.page_size
         pages = len(snapshot.hash_values)
         cc = cache.cache_controller
+        # A window that could not take staging keeps its group and its source
+        # pin; the flush gate retries the same head next tick. Never build a
+        # second group for one node (that would leak the first lock ref).
+        existing = self.streamed_backups.get(snapshot.node_id)
+        if existing is not None:
+            return self._launch_stream_batch(existing)
         aux_pages = 0
         for xfers in comp_xfers.values():
             for t in xfers:
@@ -914,8 +930,30 @@ WRITE_METHODS = '''    # ---- streamed backup (intent larger than the write wind
             extra_pools=aux or None,
         )
         if host_indices is None:
+            # Another write's staging is still in flight (or a parked
+            # prefetch holds the pool): yield head-of-line and retry from the
+            # next flush gate. Aborting here would drop a stageable span.
             self.staging_budget.release(lease)
-            return self._finish_stream_group(group, False, "staging")
+            availability = {}
+            for pool_name, entry in cc.mem_pool_host.entry_map.items():
+                try:
+                    availability[str(pool_name)] = int(
+                        entry.host_pool.available_size()
+                    )
+                except Exception:
+                    continue
+            logger.debug(
+                "HiCache streamed batch staging deferred node=%s window=%d/%d "
+                "pages=%d final=%s aux=%s available=%s",
+                node_id,
+                group.next_range,
+                len(group.ranges),
+                pages,
+                final,
+                [str(t.name) for t in aux],
+                availability,
+            )
+            return False
         window_hashes = list(snapshot.hash_values[first:end])
         prefix_keys = snapshot.prefix_keys
         if prefix_keys is not None:
@@ -1031,9 +1069,21 @@ RELEASE_HOLD_NEW = """        self._cache._finish_storage_prefetch(request, fulf
             cache.token_to_kv_pool_allocator.free(device)
         for name, indices in staged.device_aux or ():
             entry = cc.mem_pool_host.entry_map.get(name)
-            if entry is None:
+            if entry is None or indices is None or indices.numel() == 0:
                 continue
-            free_fn = entry.device_free_fn or entry.device_pool.free
+            # KV-derived sidecars share the KV slots freed above and are never
+            # recorded here; a pool without a free hook (a derived QSA view)
+            # cannot own independent slots, so never call an absent method.
+            free_fn = entry.device_free_fn or getattr(entry.device_pool, "free", None)
+            if free_fn is None:
+                logger.warning(
+                    "HiCache streamed restore cannot release %s slots (%d): "
+                    "%s has no free hook",
+                    name,
+                    int(indices.numel()),
+                    type(entry.device_pool).__name__,
+                )
+                continue
             free_fn(indices)
         if staged.stream_lease:
             self.staging_budget.release(staged.stream_lease)
@@ -1253,6 +1303,18 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
             self._cache._log_storage_prefetch_deferred(hit_tokens, "window_aux")
             self.release_anchor_lock(request)
             return False
+        logger.info(
+            "HiCache streamed restore planned req=%s tokens=%d pages=%d "
+            "window=%d ranges=%d aux_pages=%d matched=%d query_hit=%d",
+            request.rid,
+            hit_tokens,
+            pages,
+            window,
+            len(ranges),
+            aux_pages,
+            len(prefix_tokens),
+            int(getattr(operation, "storage_hit_count", 0) or 0),
+        )
         sidecar_kv = []
         sidecar_other = []
         for transfer in operation.pool_transfers or ():
@@ -1402,7 +1464,16 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
             if first > 0
             else state.last_hash
         )
-        window_op = PrefetchOperation(
+        # The hybrid controller uses its own PrefetchOperation (pool transfers,
+        # assume-stored, sidecar fields); the base manager class does not take
+        # these arguments. Take the class from the live query operation so a
+        # window is the same operation type the controller queued.
+        operation_cls = (
+            type(info.operation)
+            if info is not None and info.operation is not None
+            else PrefetchOperation
+        )
+        window_op = operation_cls(
             request,
             window_key,
             prev_hash,
@@ -1434,6 +1505,19 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
         state.lease_bytes = lease
         state.inflight = True
         state.phase = "fetch"
+        state.deferred_ticks = 0
+        logger.info(
+            "HiCache streamed restore window submitted req=%s window=%d/%d "
+            "tokens=%d final=%s aux=%d staging=%d occupied=%d",
+            request.rid,
+            state.next_range + 1,
+            len(state.ranges),
+            tokens,
+            final,
+            len(aux),
+            int(cc.mem_pool_host.available_size()),
+            int(cc.prefetch_tokens_occupied),
+        )
         cc.prefetch_buffer.put(window_op)
         return True
 
@@ -1444,6 +1528,12 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
             return
         state.phase = "consume"
         state.inflight = False
+        logger.debug(
+            "HiCache streamed restore window acked req=%s window=%d/%d",
+            request.rid,
+            state.next_range + 1,
+            len(state.ranges),
+        )
 
     def check_streamed_restore(self, request: CacheRequestHandle) -> bool:
         """Drive one streamed restore tick; True once it is settled."""
@@ -1452,6 +1542,25 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
             return True
         if state.phase in ("ready", "failed"):
             return True
+        state.ticks += 1
+        if state.ticks % 400 == 1:
+            cc = self._cache.cache_controller
+            ack_queue = getattr(cc, "ack_prefetch_queue", None)
+            logger.info(
+                "HiCache streamed restore state req=%s ticks=%d phase=%s "
+                "inflight=%s window=%d/%d completed=%d staging=%d occupied=%d "
+                "prefetch_acks=%d",
+                request.rid,
+                state.ticks,
+                state.phase,
+                state.inflight,
+                state.next_range + 1,
+                len(state.ranges),
+                int(getattr(state.operation, "completed_tokens", 0) or 0),
+                int(cc.mem_pool_host.available_size()),
+                int(cc.prefetch_tokens_occupied),
+                ack_queue.qsize() if ack_queue is not None else -1,
+            )
         if state.phase == "fetch":
             if state.deferred:
                 # The previous window completed its H2D but the next one could
@@ -1515,14 +1624,38 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
         )
         if device is None:
             state.phase = "consume"
+            if state.ticks % 400 == 0:
+                logger.info(
+                    "HiCache streamed restore window retry req=%s window=%d/%d: "
+                    "device slots unavailable",
+                    state.request.rid,
+                    state.next_range + 1,
+                    len(state.ranges),
+                )
             return False
         state.windows.append(device)
         for transfer in transfers:
-            if transfer.device_indices is not None:
+            # KV-derived sidecar slots are the KV slots freed with
+            # ``device``; only independently allocated pools own theirs.
+            if (
+                transfer.indices_from_pool is None
+                and transfer.device_indices is not None
+            ):
                 state.aux_device.append((transfer.name, transfer.device_indices))
         state.load_ack = ack_id
         state.phase = "load"
         self._stream_load_acks[ack_id] = state
+        # No batch is formed while this request is still queued on its own
+        # prefetch, so the scheduler's batch-time kick never reaches this H2D:
+        # submit it here or the fill ack never arrives and the request waits
+        # forever in ``load``.
+        kick = getattr(cache, "ready_to_load_host_cache", None)
+        if kick is not None:
+            kick()
+        else:
+            start = getattr(cc, "start_loading", None)
+            if start is not None:
+                start()
         return True
 
     def _try_finish_stream_load(self, ack_id: int) -> Optional[bool]:
@@ -1547,6 +1680,12 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
         )
         state.prefetch_tokens = 0
         state.next_range += 1
+        logger.info(
+            "HiCache streamed restore window copied req=%s window=%d/%d",
+            state.request.rid,
+            state.next_range,
+            len(state.ranges),
+        )
         if state.next_range >= len(state.ranges):
             self._park_streamed_restore(state)
             return True
@@ -1638,6 +1777,10 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
             )
             if state.phase != "fetch" or completed:
                 self._free_staging_now(state.host_indices[:completed], [])
+                # A window ACK still in flight must not free this prefix a
+                # second time; the ACK drain releases only the unused tail.
+                if state.operation is not None:
+                    state.operation.stream_host_prefix_released = True
             state.host_indices = None
         if state.lease_bytes:
             self.staging_budget.release(state.lease_bytes)
@@ -1698,7 +1841,9 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
             entry = cc.mem_pool_host.entry_map.get(name)
             if entry is None:
                 continue
-            free_fn = entry.device_free_fn or entry.device_pool.free
+            free_fn = entry.device_free_fn or getattr(entry.device_pool, "free", None)
+            if free_fn is None:
+                continue
             free_fn(indices[:trim_tokens])
         if staged.device_aux:
             staged.device_aux = [
@@ -1706,6 +1851,20 @@ READ_METHODS = '''    # ---- streamed restore (storage hit larger than the read 
             ]
 
     def _log_stream_window_deferred(self, state: _StreamedRestore, reason: str) -> None:
+        state.deferred_ticks += 1
+        if state.deferred_ticks in (1, 10, 100) or state.deferred_ticks % 1000 == 0:
+            cc = self._cache.cache_controller
+            logger.info(
+                "HiCache streamed restore window deferred req=%s reason=%s "
+                "window=%d/%d ticks=%d available=%d occupied=%d",
+                state.request.rid,
+                reason,
+                state.next_range + 1,
+                len(state.ranges),
+                state.deferred_ticks,
+                int(cc.mem_pool_host.available_size()),
+                int(cc.prefetch_tokens_occupied),
+            )
         self._cache._log_storage_prefetch_deferred(
             state.window_tokens or self._cache.page_size, reason
         )

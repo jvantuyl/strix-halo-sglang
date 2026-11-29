@@ -38,6 +38,31 @@ alone), then the same request again. It must report
 verification. The server needs `--enable-metrics` and a fresh file store;
 `HICACHE_STORAGE_DIR` (host-reachable) or `HICACHE_TRIAL_CONTAINER` names the
 store to count.
+
+`--fixture 96k --disk` is the streamed M2 case: 96,000 IDs from
+`random.Random(96000).choices(range(256, 12000), k=96000)`. The cold arm is
+the fresh reference (its 24 IDs are captured in the same profile); the
+restored arm must report the storage tier only (`host: 0, device: 0`),
+match the cold IDs exactly and verify drafts. The same store sizes and the
+`sglang:hicache_staging_*` gauges are recorded for M3 sizing; the pinned
+high-water must stay at or below the 512 MiB budget
+(`SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912`) and the post-drain lease
+and host-prefix counters must be zero.
+
+The restored token count is not the page-aligned span of the prompt: a
+restore can only land on a *recurrent* checkpoint, and the pipeline donates
+those at prefill extend ends. With `fsched` (which pins
+`chunked_prefill_size=2048`) and NEXTN reserving one 64-token page, extends
+end on multiples of 1,984 tokens, i.e. on 31-page boundaries. A 96,000-ID
+prompt can therefore prefetch at most `page_align(96,000 - 1) = 95,936`
+tokens (1,499 pages) and the deepest checkpoint at or below that span is
+`floor(95,936 / 1,984) * 1,984 = 95,232` tokens (1,488 pages). The store
+still holds all 1,500 KV page records because the cold prefill wrote every
+page it computed; only the 95,936-token *endpoint* is unreachable. Forcing
+that endpoint (a truncated re-send whose page-aligned insert depth is one
+page shallower than the state it donates) stores a checkpoint whose state is
+one page ahead of its key: a restore then returns wrong IDs, which is why
+this arm asserts the reachable checkpoint instead of the span.
 """
 from __future__ import annotations
 
@@ -55,11 +80,34 @@ URL = os.environ.get("SGLANG_URL", "http://127.0.0.1:18038")
 CONTAINER = os.environ.get("HICACHE_TRIAL_CONTAINER", "")
 STORAGE_DIR = os.environ.get("HICACHE_STORAGE_DIR", "")
 REFERENCE = "d278073d061aee2c8b340da75d11962b12f1894b436c04ee1bf6bd74aab0cdde"
-PROMPT_IDS = random.Random(1771).choices(range(256, 12000), k=1985)
-PROMPT_SHA256 = hashlib.sha256(
-    json.dumps(PROMPT_IDS, separators=(",", ":")).encode()
-).hexdigest()
-KV_PAGES = 31
+STAGING_BUDGET_BYTES = 536870912
+KV_PAGE_BYTES = 851968
+FIXTURES = {
+    "short": {
+        "seed": 1771,
+        "length": 1985,
+        "span_end": 1984,
+        "chunk_grid": 1984,
+        "expected_cached": 1984,
+        "kv_pages": 31,
+        "reference": REFERENCE,
+    },
+    # M2: 96,000 IDs. The page-aligned prefetch span is
+    # page_align(96,000 - 1) = 95,936 tokens, but a restore must land on a
+    # donate point: prefill extends end on the fsched chunk grid (1,984
+    # tokens = 31 pages), so the deepest exact checkpoint below the span is
+    # 1,488 pages = 95,232 tokens. The cold run still writes all 1,500 KV
+    # page records (1,500 * 851,968 B) plus one checkpoint per extend end.
+    "96k": {
+        "seed": 96000,
+        "length": 96000,
+        "span_end": 95936,
+        "chunk_grid": 1984,
+        "expected_cached": 95232,
+        "kv_pages": 1500,
+        "reference": None,
+    },
+}
 POOLS = ("kv", "mamba", "indexer")
 METRIC_KEYS = (
     "sglang:backuped_tokens_total",
@@ -70,7 +118,28 @@ METRIC_KEYS = (
     "sglang:storage_prefetch_hit_tokens_total",
     "sglang:storage_prefetch_unfulfilled_tokens_total",
     "sglang:storage_prefetch_deferred_tokens_total",
+    "sglang:hicache_staging_limit_bytes",
+    "sglang:hicache_staging_backing_bytes",
+    "sglang:hicache_staging_reserved_bytes",
+    "sglang:hicache_staging_pinned_allocated_bytes",
+    "sglang:hicache_staging_pinned_current_bytes",
+    "sglang:hicache_staging_pinned_peak_bytes",
+    "sglang:hicache_staging_scratch_reserved_bytes",
+    "sglang:hicache_staging_scratch_peak_bytes",
+    "sglang:hicache_staging_high_water_bytes",
+    "sglang:hicache_staging_leased_bytes",
+    "sglang:hicache_staging_windows_write",
+    "sglang:hicache_staging_windows_read",
+    "sglang:hicache_staging_refusals",
 )
+
+
+def fixture_ids(name: str) -> list[int]:
+    spec = FIXTURES[name]
+    return random.Random(spec["seed"]).choices(range(256, 12000), k=spec["length"])
+
+
+PROMPT_IDS = fixture_ids("short")
 
 
 def post(path: str, payload: dict, timeout: int = 120) -> dict:
@@ -171,7 +240,44 @@ def classify(names: list[str]) -> dict[str, int]:
     return counts
 
 
-def wait_drain(label: str, timeout: float, require_files: bool = True) -> dict:
+def _classify_name(name: str) -> str:
+    stem = name[: -len(".bin")]
+    for pool in POOLS[1:]:
+        if f".{pool}" in stem:
+            return pool
+    return "kv"
+
+
+def storage_sizes() -> dict[str, int]:
+    """Apparent bytes of the file record, per pool and total."""
+    if CONTAINER:
+        out = subprocess.check_output(
+            [
+                "docker", "exec", CONTAINER, "sh", "-c",
+                f"find {STORAGE_DIR or '/storage'} -maxdepth 1 -name '*.bin' "
+                "-printf '%s %f\\n'",
+            ],
+            timeout=60,
+        ).decode()
+        rows = [line.split(" ", 1) for line in out.splitlines() if line.strip()]
+    else:
+        rows = [
+            (str(entry.stat().st_size), entry.name)
+            for entry in os.scandir(STORAGE_DIR)
+            if entry.is_file() and entry.name.endswith(".bin")
+        ]
+    sizes = {pool: 0 for pool in POOLS}
+    sizes["total"] = 0
+    for nbytes, name in rows:
+        pool = _classify_name(name)
+        sizes[pool] += int(nbytes)
+        sizes["total"] += int(nbytes)
+    return sizes
+
+
+def wait_drain(
+    label: str, timeout: float, require_files: bool = True, expect_kv: int = 0
+) -> dict:
     """Wait until the file record is stable and every staging lease is freed."""
     deadline = time.monotonic() + timeout
     samples: list[dict] = []
@@ -186,8 +292,10 @@ def wait_drain(label: str, timeout: float, require_files: bool = True) -> dict:
         last = key
         drained = (
             sample["metrics"].get("sglang:hicache_host_used_tokens", 0) == 0
+            and sample["metrics"].get("sglang:hicache_staging_leased_bytes", 0) == 0
             and stable >= 2
             and (counts["total"] > 0 or not require_files)
+            and counts["kv"] >= expect_kv
         )
         print(json.dumps({"drain": label, **sample, "stable": stable}), flush=True)
         if drained:
@@ -201,20 +309,29 @@ def wait_drain(label: str, timeout: float, require_files: bool = True) -> dict:
     }
 
 
-def request(salt: str, expected_cached: int, label: str, prefix: str):
+def request(
+    salt: str,
+    expected_cached: int,
+    label: str,
+    prefix: str,
+    prompt_ids: list[int] | None = None,
+    reference: str | None = REFERENCE,
+    expected_completion: int = 24,
+):
+    prompt_ids = PROMPT_IDS if prompt_ids is None else prompt_ids
     payload = {
-        "input_ids": PROMPT_IDS,
+        "input_ids": prompt_ids,
         "cache_salt": prefix + salt,
         "stream": False,
         "sampling_params": {
             "temperature": 0,
             "sampling_seed": 1234,
             "ignore_eos": True,
-            "max_new_tokens": 24,
+            "max_new_tokens": expected_completion,
         },
     }
     started = time.monotonic()
-    response = post("/generate", payload)
+    response = post("/generate", payload, timeout=900)
     meta = response["meta_info"]
     ids = response["output_ids"]
     digest = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
@@ -237,61 +354,175 @@ def request(salt: str, expected_cached: int, label: str, prefix: str):
     print(json.dumps(row), flush=True)
 
     problems = []
-    if row["prompt_tokens"] != len(PROMPT_IDS):
+    if row["prompt_tokens"] != len(prompt_ids):
         problems.append(f"prompt_tokens={row['prompt_tokens']}")
-    if row["completion_tokens"] != len(ids) or len(ids) != 24:
+    if row["completion_tokens"] != len(ids) or len(ids) != expected_completion:
         problems.append(f"completion_tokens={row['completion_tokens']}")
     if row["cached_tokens"] != expected_cached:
         problems.append(f"cached_tokens={row['cached_tokens']} != {expected_cached}")
     if not row["spec_verify_ct"]:
         problems.append("no draft verification")
-    if row["finish_reason"] != {"type": "length", "length": 24}:
+    if row["finish_reason"] != {"type": "length", "length": expected_completion}:
         problems.append(f"finish_reason={row['finish_reason']}")
-    if digest != REFERENCE:
-        problems.append(f"output_sha256={digest} != native reference")
+    if reference is not None and digest != reference:
+        problems.append(f"output_sha256={digest} != reference")
     return row, problems
 
 
-def disk_arm(args) -> tuple[dict, list[str]]:
+def disk_arm(args, fixture: str) -> tuple[dict, list[str]]:
     """Cold write-through, drain, private GPU eviction, disk-only restore."""
     if not CONTAINER and not STORAGE_DIR:
         return {}, [
             "--disk needs HICACHE_TRIAL_CONTAINER or HICACHE_STORAGE_DIR "
             "to count the file store"
         ]
+    spec = FIXTURES[fixture]
+    prompt_ids = fixture_ids(fixture)
+    expected_cached = spec["expected_cached"]
+    kv_pages = spec["kv_pages"]
     problems: list[str] = []
-    result: dict = {}
+    result: dict = {
+        "fixture": fixture,
+        "prompt_sha256": hashlib.sha256(
+            json.dumps(prompt_ids, separators=(",", ":")).encode()
+        ).hexdigest(),
+        # The restore endpoint is a recurrent checkpoint, not the page-aligned
+        # span: extends end on the chunk grid, so the deepest restorable end is
+        # the largest grid multiple at or below the span.
+        "endpoint": {
+            "span_end": spec["span_end"],
+            "chunk_grid": spec["chunk_grid"],
+            "restorable": expected_cached,
+            "reachable": expected_cached
+            == (spec["span_end"] // spec["chunk_grid"]) * spec["chunk_grid"],
+        },
+    }
+    if not result["endpoint"]["reachable"]:
+        problems.append(
+            f"fixture endpoint {expected_cached} is not on the "
+            f"{spec['chunk_grid']}-token chunk grid below the "
+            f"{spec['span_end']}-token span"
+        )
+
+    # The budget must be resolved before the first request: its limit is read
+    # from the pinned backing the pools allocated at startup, not chosen later.
+    # Prometheus gauges are only published with the first batch's stats, so a
+    # zero here means "no batch yet", not "no budget"; HICACHE_SERVER_LOG (the
+    # private trial's log) is the direct pre-allocation readback.
+    startup = metrics()
+    result["startup_metrics"] = startup
+    startup_limit = startup.get("sglang:hicache_staging_limit_bytes")
+    if startup_limit not in (0, None, STAGING_BUDGET_BYTES):
+        problems.append(
+            "startup staging limit="
+            f"{startup_limit} != {STAGING_BUDGET_BYTES} "
+            "(SGLANG_HICACHE_STAGING_BUDGET_BYTES)"
+        )
+    server_log = os.environ.get("HICACHE_SERVER_LOG", "")
+    if server_log:
+        with open(server_log, errors="replace") as handle:
+            text = handle.read()
+        budget_lines = [
+            line for line in text.splitlines() if "HiCache staging budget:" in line
+        ]
+        result["server_log_budget"] = budget_lines
+        if not any(
+            f"limit={STAGING_BUDGET_BYTES}" in line for line in budget_lines
+        ):
+            problems.append(
+                f"{server_log} has no startup line with "
+                f"limit={STAGING_BUDGET_BYTES}"
+            )
+        if budget_lines and not any("pinned=" in line for line in budget_lines):
+            problems.append(f"{server_log} startup line has no pinned readback")
+    print(
+        json.dumps(
+            {
+                "startup_staging": {
+                    key: startup.get(f"sglang:hicache_staging_{key}")
+                    for key in (
+                        "limit_bytes",
+                        "backing_bytes",
+                        "pinned_allocated_bytes",
+                        "pinned_peak_bytes",
+                        "scratch_reserved_bytes",
+                    )
+                },
+                "server_log": server_log or None,
+            }
+        ),
+        flush=True,
+    )
+
     initial = classify(storage_files())
     result["initial_counts"] = initial
     if initial["total"]:
         return result, [f"file store is not empty at start: {initial}"]
 
-    cold, cold_problems = request("disk-a", 0, "disk_cold_a", args.salt_prefix)
+    cold, cold_problems = request(
+        "disk-a", 0, "disk_cold_a", args.salt_prefix, prompt_ids, spec["reference"]
+    )
     result["cold"] = cold
+    cold_ids = cold["output_ids"]
     problems.extend(f"cold: {p}" for p in cold_problems)
 
-    backup = wait_drain("backup", args.drain_timeout)
+    backup = wait_drain("backup", args.drain_timeout, expect_kv=kv_pages)
     result["backup"] = backup
     counts = backup["counts"]
     if not backup["drained"]:
         problems.append(f"backup never drained (files={counts})")
-    if counts["kv"] != KV_PAGES:
-        problems.append(f"kv files={counts['kv']} != {KV_PAGES}")
-    if counts["mamba"] < 1 or counts["indexer"] < 1:
+    if counts["kv"] != kv_pages:
+        problems.append(f"kv files={counts['kv']} != {kv_pages}")
+    if counts["mamba"] < 1 or counts["indexer"] < kv_pages:
         problems.append(f"compound record incomplete: {counts}")
+    sizes = storage_sizes()
+    result["store_bytes"] = sizes
+    result["checkpoints"] = counts["mamba"]
+    print(json.dumps({"store_bytes": sizes, "counts": counts}), flush=True)
+    if sizes["kv"] != kv_pages * KV_PAGE_BYTES:
+        problems.append(
+            f"kv bytes={sizes['kv']} != {kv_pages} * {KV_PAGE_BYTES}"
+        )
+    if sizes["mamba"] <= 0 or sizes["indexer"] <= 0:
+        problems.append(f"compound record has no bytes: {sizes}")
     met = backup["metrics"]
+    if met.get("sglang:hicache_staging_limit_bytes") != STAGING_BUDGET_BYTES:
+        problems.append(
+            "staging limit after the first batch="
+            f"{met.get('sglang:hicache_staging_limit_bytes')} != "
+            f"{STAGING_BUDGET_BYTES}"
+        )
+    backing = met.get("sglang:hicache_staging_backing_bytes", 0)
+    allocated = met.get("sglang:hicache_staging_pinned_allocated_bytes", 0)
+    if backing <= 0:
+        problems.append("no HiCache staging backing registered after the first batch")
+    if allocated != backing:
+        problems.append(f"idle pinned_allocated={allocated} != backing={backing}")
     if met.get("sglang:hicache_backup_dropped_tokens_total", 0) != 0:
         problems.append(
             "backup dropped tokens="
             f"{met.get('sglang:hicache_backup_dropped_tokens_total')}"
         )
-    if met.get("sglang:backuped_tokens_total", 0) < 1984:
+    if met.get("sglang:backuped_tokens_total", 0) < expected_cached:
         problems.append(
             "acknowledged backuped_tokens="
-            f"{met.get('sglang:backuped_tokens_total')} < 1984"
+            f"{met.get('sglang:backuped_tokens_total')} < {expected_cached}"
         )
     if met.get("sglang:hicache_host_used_tokens") != 0:
         problems.append("host staging still allocated after the write drain")
+    if met.get("sglang:hicache_staging_leased_bytes") != 0:
+        problems.append("staging lease live after the write drain")
+    if met.get("sglang:hicache_staging_pinned_peak_bytes", 0) > STAGING_BUDGET_BYTES:
+        problems.append(
+            "pinned high-water after backup="
+            f"{met.get('sglang:hicache_staging_pinned_peak_bytes')} "
+            f"> {STAGING_BUDGET_BYTES}"
+        )
+    windows_write = int(met.get("sglang:hicache_staging_windows_write", 0))
+    # Prometheus gauges/counters are published with batch stats, so the write
+    # window count is still 0 in the drain snapshot that races the final
+    # batches; it is read again from the post-restore drain below.
+    result["windows_write_at_backup"] = windows_write
 
     files_before = storage_files()
     started = time.monotonic()
@@ -311,35 +542,112 @@ def disk_arm(args) -> tuple[dict, list[str]]:
     if not eviction["storage_intact"]:
         problems.append("private GPU eviction changed the file record")
 
-    restore, restore_problems = request("disk-a", 1984, "disk_a", args.salt_prefix)
+    restore, restore_problems = request(
+        "disk-a",
+        expected_cached,
+        "disk_a",
+        args.salt_prefix,
+        prompt_ids,
+        reference=None,
+    )
     result["restore"] = restore
     problems.extend(f"disk: {p}" for p in restore_problems)
     details = restore["cached_tokens_details"]
-    if details.get("storage") != 1984:
+    if details.get("storage") != expected_cached:
         problems.append(
-            f"disk: cached_tokens_details.storage={details.get('storage')} != 1984"
+            "disk: cached_tokens_details.storage="
+            f"{details.get('storage')} != {expected_cached}"
         )
     for tier in ("host", "device"):
         if int(details.get(tier, 0)):
             problems.append(
                 f"disk: cached_tokens_details.{tier}={details.get(tier)} != 0"
             )
+    first_difference = next(
+        (
+            index
+            for index, (a, b) in enumerate(zip(cold_ids, restore["output_ids"]))
+            if a != b
+        ),
+        None,
+    )
+    result["first_difference"] = first_difference
+    if first_difference is not None:
+        print(
+            f"cold/disk diverge at index={first_difference} "
+            f"cold={cold_ids[first_difference]} "
+            f"disk={restore['output_ids'][first_difference]}",
+            flush=True,
+        )
+        print(f"cold raw={cold_ids}", flush=True)
+        print(f"disk raw={restore['output_ids']}", flush=True)
+        problems.append(f"cold/disk diverge at index {first_difference}")
 
-    after = wait_drain("restore", min(args.drain_timeout, 120.0))
+    after = wait_drain(
+        "restore", min(args.drain_timeout, 180.0), expect_kv=kv_pages
+    )
     result["restore_drain"] = after
     if not after["drained"]:
         problems.append("restore never drained")
     met = after["metrics"]
     if met.get("sglang:hicache_host_used_tokens") != 0:
         problems.append("host staging still allocated after the restore drain")
+    if met.get("sglang:hicache_staging_leased_bytes") != 0:
+        problems.append("staging lease live after the restore drain")
+    if met.get("sglang:hicache_staging_pinned_peak_bytes", 0) > STAGING_BUDGET_BYTES:
+        problems.append(
+            "pinned high-water after restore="
+            f"{met.get('sglang:hicache_staging_pinned_peak_bytes')} "
+            f"> {STAGING_BUDGET_BYTES}"
+        )
     if met.get("sglang:storage_prefetch_unfulfilled_tokens_total", 0) > 0:
         problems.append("unfulfilled storage prefetch tokens > 0")
-    if met.get("sglang:storage_prefetch_hit_tokens_total", 0) < 1984:
-        problems.append("no storage prefetch hit recorded")
+    if met.get("sglang:storage_prefetch_hit_tokens_total", 0) < expected_cached:
+        problems.append(
+            "storage prefetch hit tokens="
+            f"{met.get('sglang:storage_prefetch_hit_tokens_total')} < "
+            f"{expected_cached}"
+        )
+    windows_write = int(met.get("sglang:hicache_staging_windows_write", 0))
+    windows_read = int(met.get("sglang:hicache_staging_windows_read", 0))
+    result["windows_write"] = windows_write
+    result["windows_read"] = windows_read
+    # The 96k write intent and the restored span must not fit one arena-sized
+    # transfer: both directions have to stream through several windows.
+    if fixture == "96k" and windows_write < 2:
+        problems.append(
+            f"96k backup used {windows_write} write windows; expected >1"
+        )
+    if fixture == "96k" and windows_read < 2:
+        problems.append(
+            f"96k restore used {windows_read} read windows; expected >1"
+        )
     final = classify(storage_files())
     if final["total"] != counts["total"]:
         problems.append(f"restore changed the file record: {counts} -> {final}")
+    final_sizes = storage_sizes()
+    if final_sizes != sizes:
+        problems.append(f"restore changed the store bytes: {sizes} -> {final_sizes}")
     result["final_counts"] = final
+    result["final_store_bytes"] = final_sizes
+    result["staging"] = {
+        key: met.get(f"sglang:hicache_staging_{key}")
+        for key in (
+            "limit_bytes",
+            "backing_bytes",
+            "pinned_allocated_bytes",
+            "pinned_current_bytes",
+            "pinned_peak_bytes",
+            "scratch_reserved_bytes",
+            "scratch_peak_bytes",
+            "high_water_bytes",
+            "leased_bytes",
+            "windows_write",
+            "windows_read",
+            "refusals",
+        )
+    }
+    print(json.dumps({"final_staging": result["staging"]}), flush=True)
     return result, problems
 
 
@@ -347,6 +655,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--salt-prefix", default="")
     parser.add_argument("--out", default="")
+    parser.add_argument(
+        "--fixture",
+        choices=sorted(FIXTURES),
+        default="short",
+        help="fixed prompt: the 1,985-ID M1 fixture or the 96,000-ID M2 fixture",
+    )
     parser.add_argument(
         "--disk",
         action="store_true",
@@ -359,6 +673,10 @@ def main() -> int:
         help="seconds to wait for each staging drain",
     )
     args = parser.parse_args()
+    prompt_ids = fixture_ids(args.fixture)
+    prompt_sha256 = hashlib.sha256(
+        json.dumps(prompt_ids, separators=(",", ":")).encode()
+    ).hexdigest()
 
     config = get("/server_info")
     keys = (
@@ -418,21 +736,26 @@ def main() -> int:
                 "server_info hicache_write_policy="
                 f"{config.get('hicache_write_policy')!r} != 'write_through'"
             )
-        disk_result, disk_problems = disk_arm(args)
+        disk_result, disk_problems = disk_arm(args, args.fixture)
         problems.extend(disk_problems)
+        expected_cached = FIXTURES[args.fixture]["expected_cached"]
         result = {
             "fixture": {
-                "input_ids": "random.Random(1771).choices(range(256, 12000), k=1985)",
-                "prompt_sha256": PROMPT_SHA256,
+                "name": args.fixture,
+                "input_ids": (
+                    f"random.Random({FIXTURES[args.fixture]['seed']})"
+                    f".choices(range(256, 12000), k={len(prompt_ids)})"
+                ),
+                "prompt_sha256": prompt_sha256,
                 "sampling_seed": 1234,
                 "temperature": 0,
                 "max_new_tokens": 24,
             },
-            "reference_sha256": REFERENCE,
+            "reference_sha256": FIXTURES[args.fixture]["reference"],
             "server_info": server,
             "mode": "disk",
+            "disk": disk_result,
         }
-        result.update(disk_result)
         result["problems"] = problems
         if args.out:
             with open(args.out, "x") as handle:
@@ -443,18 +766,28 @@ def main() -> int:
             return 1
         print(
             "DISK OK: cold write-through drained to a compound record; "
-            "private eviction kept it; storage-only 1984 with identical 24 IDs",
+            f"private eviction kept it; storage-only {expected_cached} "
+            "with identical 24 IDs",
             flush=True,
         )
         return 0
+
+    if args.fixture != "short":
+        print(
+            f"--fixture {args.fixture} has no device-hit parity arm; use --disk",
+            flush=True,
+        )
+        return 2
 
     arms = {}
     for salt, label, cached in (
         ("parity-a", "cold_a", 0),
         ("parity-b", "cold_b", 0),
-        ("parity-a", "device_a", 1984),
+        ("parity-a", "device_a", FIXTURES["short"]["expected_cached"]),
     ):
-        row, arm_problems = request(salt, cached, label, args.salt_prefix)
+        row, arm_problems = request(
+            salt, cached, label, args.salt_prefix, prompt_ids, REFERENCE
+        )
         arms[label] = row
         problems.extend(f"{label}: {p}" for p in arm_problems)
 
@@ -493,8 +826,11 @@ def main() -> int:
 
     result = {
         "fixture": {
-            "input_ids": "random.Random(1771).choices(range(256, 12000), k=1985)",
-            "prompt_sha256": PROMPT_SHA256,
+            "name": "short",
+            "input_ids": (
+                "random.Random(1771).choices(range(256, 12000), k=1985)"
+            ),
+            "prompt_sha256": prompt_sha256,
             "sampling_seed": 1234,
             "temperature": 0,
             "max_new_tokens": 24,

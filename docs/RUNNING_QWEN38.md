@@ -145,7 +145,7 @@ part of the rollback.
 | [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
 | [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
 | [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (124 checks). |
-| [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (pinned backing resolved and reserved before the first pin, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation`, `page_contiguous_segments`/`batch_get_segments`/`plan_buffer_backing` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a multi-window restore fetches, loads and frees one page-aligned window at a time and publishes/credits only at the final copy. Rounded backing for every pool is resolved from the device pools and reserved before the first host pool pins, so an over-budget stack is refused with nothing allocated; registration then verifies the actual pinned bytes. File pages are read/written through the hosts' contiguous page runs or one bounded pageable scratch page, so no pinned dummy pages remain outside the ledger. A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero. Readback: `sglang:hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (159 checks). |
+| [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (pinned backing resolved and reserved before the first pin, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation`, `page_contiguous_segments`/`batch_get_segments`/`plan_buffer_backing` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a window that cannot start because every staging slot is busy defers instead of failing the group (queue head, source pin and beliefs kept, retried next tick); a multi-window restore fetches, loads and frees one page-aligned window at a time, kicks the cache controller's load queue after each window, and publishes/credits only at the final copy. Rounded backing for every pool is resolved from the device pools and reserved before the first host pool pins, so an over-budget stack is refused with nothing allocated; registration then verifies the actual pinned bytes. File pages are read/written through the hosts' contiguous page runs or one bounded pageable scratch page, so no pinned dummy pages remain outside the ledger. A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero. Readback: `sglang:hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (165 checks). |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
@@ -273,6 +273,60 @@ Measured on 2026-11-29 (private trial, full 524,288-token device pool): store
 5.0 s of drain, `backuped_tokens_total` 1,984, host staging back to 0, then
 `/flush_cache` in 0.9 s with all 63 files intact and a storage-only repeat
 in 1.6 s (`storage:1984`, host/device 0, same IDs, 10 verifications).
+
+### HiCache trial: streamed 96k disk qualification (M2)
+
+The 96k arm streams a 96,000-ID prefix to the file store and back through more
+than one transfer window in each direction under the hard aggregate staging
+budget. It is the same trial image and serving shape as M1 with sub-GB host
+staging instead of the 3 GB pool:
+
+```text
+--hicache-size 0 --hicache-ratio 0.003   # host KV pool resolves to 1,600 tokens
+SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912   # launcher env; resolved and
+                                                # reserved before the first pin
+```
+
+No host port is published, so the client runs inside the private container:
+
+```sh
+docker exec -i -e HICACHE_STORAGE_DIR=/storage -e HICACHE_SERVER_LOG=/work/server.log \
+    <trial-container> python3 -B /work/live_hicache_short_parity.py \
+    --fixture 96k --disk --out /work/disk96.json --drain-timeout 900
+```
+
+Measured on 2026-11-29 (private trial, `--network none`, loopback `18038`, full
+524,288-token device pool, fresh empty store):
+
+| measurement | value |
+| --- | --- |
+| startup budget | `HiCache staging budget: limit=536870912 pinned=81649680 (peak 81649680) scratch=0 (indexer=1331200, kv=21299200, mamba=59019280)` |
+| cold 96,000-token run | 142.1 s, 24 IDs, `output_sha256 70730fde…`, 12 NEXTN verifies, `backuped_tokens_total 96000` |
+| store | 1,500 KV (1,277,952,000 B) + 49 Mamba (2,891,944,720 B) + 1,500 indexer (79,872,000 B) = 4,249,768,720 B in 3,049 files |
+| private eviction | `/flush_cache` 0.85 s, all 3,049 files intact |
+| storage-only restore | 4.78 s, `storage: 95232, host: 0, device: 0`, the same 24 IDs, 12 verifies, 62 read windows |
+| staging | 96 write windows, 62 read windows, lease high-water 79,466,512 B, pinned peak 81,649,680 B (≤ 536,870,912 B), refusals 0 |
+| post-drain | `hicache_host_used_tokens` 0, staging leases 0 |
+
+The restored token count is the deepest *recurrent* checkpoint the pipeline can
+name, not the page-aligned span of the prompt. A restore has to land on a Mamba
+state, and states are donated at prefill extend ends; `fsched` pins
+`--chunked-prefill-size 2048` and NEXTN reserves one 64-token page, so extends
+end on 1,984-token (31-page) boundaries and the deepest checkpoint at or below
+the 95,936-token span (`page_align(96,000 - 1)`) is 95,232 tokens (1,488
+pages). The cold run still writes all 1,500 KV page records; only the
+95,936-token *endpoint* is unreachable. Forcing it does not work: a truncated
+re-send of the same prefix whose page-aligned insert depth (95,872) is one page
+shallower than the state it donates stores an inconsistent checkpoint, and a
+restore that lands on it returns degenerate, non-matching IDs (measured). The
+live arm therefore asserts the reachable checkpoint and records both the span
+and the endpoint.
+
+Store sizing for M3: the recurrent states dominate (one 59 MB checkpoint per
+1,984-token extend, 49 of them for a 96k namespace), so budget roughly 2.9 GB
+of Mamba plus 1.36 GB of KV plus indexer per 96k namespace, and expect the
+write side to stream one window at a time at the observed 96 windows per
+96,000-token prefix.
 
 ## Prerequisites
 
