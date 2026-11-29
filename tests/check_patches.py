@@ -26,7 +26,8 @@ The trial build profile replays the same steps with its restore pair:
 
 ``--test-hicache-disk`` replays both build profiles in one invocation
 (production first, then the trial profile) and runs the focused buffer-only
-file-backend and fsched eligibility/ownership checks against the trial tree.
+file-backend, fsched eligibility/ownership and streamed-window checks against
+the trial tree.
 Setting ``SGLANG_BACKPORT_PROFILE`` explicitly keeps the single-profile run.
 """
 from __future__ import annotations
@@ -278,6 +279,18 @@ def check_pinned_tree(src: Path, steps: list[tuple[str, str]]) -> int:
             )
             check(
                 "buffer-only disk lifecycle (real file backend, eligibility/ownership)",
+                result.returncode == 0,
+            )
+            # Focused CPU gate for the budgeted write/restore windows (patch 67).
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tests/check_hicache_stream.py"),
+                    str(src),
+                ]
+            )
+            check(
+                "budgeted write/restore windows (real file backend, budget/faults)",
                 result.returncode == 0,
             )
 

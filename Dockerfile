@@ -611,3 +611,7 @@ RUN python3 /tmp/patch_prefill_heartbeat.py && rm /tmp/patch_prefill_heartbeat.p
 # --- patch 66: buffer-only Mamba/side-state disk lifecycle (trial profile only) ---
 COPY patches/patch_hicache_disk.py /tmp/patch_hicache_disk.py
 RUN python3 /tmp/patch_hicache_disk.py && rm /tmp/patch_hicache_disk.py
+
+# --- patch 67: budgeted page-aligned write/restore windows (trial profile only) ---
+COPY patches/patch_hicache_stream.py /tmp/patch_hicache_stream.py
+RUN python3 /tmp/patch_hicache_stream.py && rm /tmp/patch_hicache_stream.py

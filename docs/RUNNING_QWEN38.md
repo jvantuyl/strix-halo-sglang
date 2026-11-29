@@ -145,6 +145,7 @@ part of the rollback.
 | [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
 | [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
 | [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (124 checks). |
+| [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (one aggregate staging budget with a high-water readback, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a multi-window restore fetches, loads and frees one page-aligned window at a time and publishes/credits only at the final copy. A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero. Readback: `sglang:hicache_staging_{limit,backing,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (100 checks). |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
@@ -224,7 +225,21 @@ repeats the request. The repeat must report
 `storage:1984, host:0, device:0` with the same 24 IDs and positive
 `spec_verify_ct`, and a second drain must return the host pool to 0 with no
 unfulfilled prefetch tokens. The trial lifecycle CPU gate is
-`TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk`.
+`TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk`; its
+trial replay runs both focused files, `tests/check_hicache_disk.py` (patch 66)
+and `tests/check_hicache_stream.py` (patch 67).
+
+Spans larger than the buffer arena stream instead of dropping: a write intent
+is split into page-aligned batches with one D2H, storage write and staging
+free per batch (beliefs published per batch, recurrent/side state with the
+final batch), and a restore fetches, loads and frees one page-aligned window
+at a time before one insert and one credit at the final copy. One aggregate
+budget covers every unique host backing, including idle pools and the
+recurrent slot; over-budget allocations are refused and the high-water mark is
+readable from `sglang:hicache_staging_high_water_bytes`
+(`SGLANG_HICACHE_STAGING_BUDGET_BYTES`, 0 = no cap). A missing component,
+partial I/O or cancellation drains every window, lease and request slot before
+anything is reused, publishes nothing and credits zero.
 
 The first real run of this arm left the store empty. The finished insert was
 floored to zero by a Mamba component boundary with no tracked checkpoint, so

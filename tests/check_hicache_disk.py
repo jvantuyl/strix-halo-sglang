@@ -150,8 +150,63 @@ ComponentType = importlib.import_module(
     "sglang.srt.mem_cache.unified_cache.component_type"
 ).ComponentType
 
+
+class _StubPoolStorageResult:
+    def __init__(self):
+        self.extra_pool_hit_pages = {}
+        self.kv_hit_pages = 0
+
+    def update_extra_pool_hit_pages(self, hits):
+        self.extra_pool_hit_pages.update(hits)
+
+    def update_kv_hit_pages(self, pages):
+        self.kv_hit_pages = pages
+
+
+class _StubPrefetchOperation:
+    """Minimal PrefetchOperation for the streamed restore state machine."""
+
+    counter = 0
+
+    def __init__(
+        self,
+        handle,
+        token_ids,
+        last_hash=None,
+        prefix_keys=None,
+        pool_transfers=None,
+        assume_stored=False,
+    ):
+        self.handle = handle
+        self.request_id = handle.rid
+        self.id = _StubPrefetchOperation.counter
+        _StubPrefetchOperation.counter += 1
+        self.token_ids = list(token_ids)
+        self.last_hash = last_hash
+        self.prefix_keys = list(prefix_keys) if prefix_keys else None
+        self.pool_transfers = list(pool_transfers) if pool_transfers else None
+        self.assume_stored = assume_stored
+        self.host_indices = None
+        self.hash_value = []
+        self.all_hash_values = None
+        self.completed_tokens = 0
+        self.storage_hit_count = 0
+        self.stats_requested_tokens = 0
+        self.storage_start = 0
+        self.pool_transfers_done = not bool(pool_transfers)
+        self.pool_storage_result = _StubPoolStorageResult()
+        # Mirrors the pin: the transfer worker leaves an unfinished tail to
+        # the ACK drain.
+        self.ack_releases_incomplete_host_indices = True
+        self._terminated = False
+
+    def is_terminated(self):
+        return self._terminated
+
+
 cc_mod = types.ModuleType("sglang.srt.managers.cache_controller")
 cc_mod.HICACHE_WRITE_STAGING_POOL_FRACTION = 0.5
+cc_mod.PrefetchOperation = _StubPrefetchOperation
 sys.modules["sglang.srt.managers.cache_controller"] = cc_mod
 
 
@@ -452,6 +507,8 @@ class FakeCacheController:
         self.prefetch_tokens_occupied = 0
         self.write_ops = []
         self.storage_ops = {}
+        self.storage_completed = {}
+        self.events = []
         self._op = 100
         self.load_ops = []
         self.last_load = torch.empty(0, dtype=torch.int64)
@@ -459,6 +516,10 @@ class FakeCacheController:
 
     def start_writing(self):
         pass
+
+    def terminate_prefetch(self, operation):
+        operation._terminated = True
+        return operation.completed_tokens, operation.hash_value
 
     def write(self, device_indices, node_id=-1, extra_pools=None, flush=True):
         host = self.mem_pool_host.alloc(len(device_indices))
@@ -496,6 +557,7 @@ class FakeCacheController:
                     .expand(PAGE_SIZE, -1)
                 )
         self.write_ops.append((host, extra_pools))
+        self.events.append(("write", len(device_indices)))
         return host
 
     def write_storage(
@@ -521,10 +583,28 @@ class FakeCacheController:
         results = self.backend.batch_set_v2(transfers)
         self._op += 1
         self.storage_ops[self._op] = (transfers, results)
+        self.storage_completed[self._op] = (
+            len(results.get(PoolName.KV, ())) * PAGE_SIZE
+            if all(results.get(PoolName.KV, ()))
+            else 0
+        )
+        self.events.append(("storage", len(hash_values)))
         return self._op
 
-    def append_host_mem_release(self, *args, **kwargs):
-        pass
+    def append_host_mem_release(self, host_indices=None, extra_pools=None):
+        """Mimic a drained release queue: free the slots immediately."""
+        if host_indices is not None and host_indices.numel():
+            self.mem_pool_host.free(host_indices)
+        for transfer in extra_pools or ():
+            if (
+                transfer.host_indices is None
+                or transfer.host_indices.numel() == 0
+                or transfer.indices_from_pool is not None
+            ):
+                continue
+            entry = self.mem_pool_host.entry_map.get(transfer.name)
+            if entry is not None:
+                entry.host_pool.free(transfer.host_indices)
 
     def load(self, host_indices, node_id=-1, extra_pools=None):
         if self.fail_next_load:
@@ -566,6 +646,7 @@ class FakeCacheController:
                     dst_page = int(kv_dst[i * PAGE_SIZE]) // PAGE_SIZE
                     dev_pool.data[dst_page] = host_pool.data[src_page * PAGE_SIZE]
         self.load_ops.append((host_indices, kv_dst, extra_pools))
+        self.events.append(("load", len(host_indices)))
         self.last_load = kv_dst
         return kv_dst
 
@@ -590,15 +671,26 @@ class FakeCache:
         self.deferred = []
         self._desc = "fake cache"
         self.mamba_exist_on_insert = False
+        self.events = []
+        self.inc_lock_calls = 0
+        self.dec_lock_calls = 0
+        self.finished_prefetches = []
+        self.ongoing_prefetch = {}
+        self.prefetch_loaded_tokens_by_reqid = {}
+        self.prefetch_loaded_storage_start_by_reqid = {}
 
     def inc_lock_ref(self, node_id):
+        self.inc_lock_calls += 1
         return base.IncLockRefResult(node_id=node_id)
 
     def dec_lock_ref(self, node_id, params=None):
-        pass
+        self.dec_lock_calls += 1
 
     def evict_for_alloc(self, params):
         pass
+
+    def evict_host(self, num_tokens, *args, **kwargs):
+        return 0
 
     def _build_backup_sidecar(self, device_value, comp_xfers):
         kv = PoolTransfer(name=PoolName.KV, device_indices=device_value)
@@ -621,6 +713,29 @@ class FakeCache:
             )
         return out
 
+    def _alloc_prefetch_aux_staging(self, info, hit_tokens):
+        """Mirror of the cache's all-or-none aux staging bind."""
+        cc = self.cache_controller
+        for ct, transfers in info.comp_xfers.items():
+            for transfer in transfers:
+                if transfer.host_indices is not None or transfer.indices_from_pool:
+                    continue
+                entry = cc.mem_pool_host.entry_map.get(transfer.name)
+                pool_page = (
+                    entry.host_pool.page_size if entry is not None else self.page_size
+                )
+                num_tokens = (
+                    min(len(transfer.keys or ()), hit_tokens // self.page_size)
+                    * pool_page
+                )
+                if num_tokens == 0:
+                    continue
+                host_indices = self.components[ct].alloc_prefetch_staging(num_tokens)
+                if host_indices is None:
+                    return False
+                transfer.host_indices = host_indices
+        return True
+
     def _log_storage_prefetch_deferred(self, num_tokens, reason):
         self.deferred.append((num_tokens, reason))
 
@@ -628,10 +743,12 @@ class FakeCache:
         pass
 
     def _finish_storage_prefetch(self, request, fulfilled_tokens=0, reason=None):
-        pass
+        self.finished_prefetches.append((request.rid, fulfilled_tokens, reason))
+        self.events.append(("credit", fulfilled_tokens))
 
     def insert(self, params):
         self.inserted.append(params)
+        self.events.append(("insert", len(params.value)))
         return base.InsertResult(
             prefix_len=len(params.key),
             last_device_node=1,
@@ -689,6 +806,7 @@ def load_mamba_component():
     wanted = {
         "prepare_load_back",
         "_alloc_request_state_slot",
+        "alloc_prefetch_staging",
         "prepare_buffer_load_back",
         "finalize_load_back",
     }
@@ -726,10 +844,10 @@ def _storage_config():
     )
 
 
-def make_pipeline():
+def make_pipeline(kv_pages=16):
     """Wire a buffer-only pipeline to a real HiCacheFile backend."""
     pools_host = {
-        PoolName.KV: FakeHostPool(PAGE_SIZE, 16, 4),
+        PoolName.KV: FakeHostPool(PAGE_SIZE, kv_pages, 4),
         PoolName.MAMBA: FakeHostPool(1, 16, 8),
         PoolName.INDEXER: FakeHostPool(PAGE_SIZE, 16, 2),
         PoolName.DRAFT: FakeHostPool(PAGE_SIZE, 16, 2),
@@ -804,10 +922,14 @@ def make_pipeline():
     cache = FakeCache(controller, sidecars)
     cache.tree_core = tree
     entries[PoolName.MAMBA].device_free_fn = devices[PoolName.MAMBA].release
+    for name in (PoolName.INDEXER, PoolName.DRAFT, PoolName.DRAFT_INDEXER):
+        entries[name].device_pool = devices[name]
+        entries[name].device_free_fn = devices[name].release
 
     mamba_cls, buffer_ctx = load_mamba_component()
     mamba_comp = mamba_cls.__new__(mamba_cls)
     mamba_comp.cache = cache
+    mamba_comp._mamba_pool_host = pools_host[PoolName.MAMBA]
     cache.components = {
         ComponentType.FULL: types.SimpleNamespace(
             component_type=ComponentType.FULL,
@@ -822,6 +944,7 @@ def make_pipeline():
     pipeline._swa_window_pages = 0
     pipeline.write_backlog_cap = 10**9
     pipeline.anchor_lock_cap_tokens = 10**6
+    pipeline.staging_budget = pipeline._build_staging_budget()
     pipeline.reset()
     return types.SimpleNamespace(
         cache=cache,
