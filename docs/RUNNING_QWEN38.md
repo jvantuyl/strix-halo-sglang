@@ -157,8 +157,9 @@ is pure Triton upstream and runs unmodified.
 
 The disk HiCache work is opt-in and never part of the production image or a
 systemd deployment. Production `strix-halo-sglang:dev` keeps native prefix
-caching only; the `hicache-trial` Dockerfile step asserts that the trial
-fences and helpers are absent. Building or running the trial does not change
+caching only; the production Dockerfile step only asserts that the trial
+changes are absent, while `hicache-trial` applies the trial fences and
+helpers. Building or running the trial does not change
 production tags, unit files, drop-ins or the running service, and no
 production rollout is implied by this work.
 
@@ -246,9 +247,12 @@ path. Running it again would overwrite the retained `runtime/server.log` and
 share its 6.4 GiB populated L3 store.
 
 Copy the four files into a new private directory, give the container a new
-name and point the readiness check at the new log and output. Run the blocks
-in this section in one shell session; the later ones reuse `$trial` and
-`$name`. The first block creates a fresh empty store and does not modify the
+name and point the readiness check at the new log and output. The parent
+directory stays operator-owned `0755`; the five fresh writable directories
+need a UID-0 ACL because the launcher runs as UID 0 with `--cap-drop ALL`.
+Run the blocks in this section in one shell session; the later ones reuse
+`$trial` and `$name`. The first block creates a fresh empty store, checks
+that the container can write every writable mount, and does not modify the
 retained directory, the model assets, the trial image or any other container:
 
 ```sh
@@ -258,8 +262,20 @@ trial="/home/llm/scratch/hicache-followup-${stamp}-$$"
 name="hicache-followup-${stamp}-$$"
 retained=/home/llm/scratch/hicache-full-m3.Ui1MpM
 
+# The parent stays operator-owned 0755. The retained launcher runs UID 0 with
+# --cap-drop ALL (no CAP_DAC_OVERRIDE) and adds supplementary GID 1001, which
+# is the `llm` group on this host; llm-owned 0755 directories are still not
+# writable by it. Grant UID 0 rwx with a POSIX ACL on only the five fresh
+# writable mounts (`runtime` -> /work, `runtime/sglang-cache` ->
+# /root/.cache/sglang and /work/sglang-cache, `tmp`/`cache` under /work,
+# `storage` -> /storage). Nothing outside this private trial is changed.
+install -d -m 0755 "$trial"
 install -d -m 0755 "$trial/runtime/sglang-cache" "$trial/runtime/tmp" \
     "$trial/runtime/cache" "$trial/storage"
+setfacl -m u:0:rwx "$trial/runtime" "$trial/runtime/sglang-cache" \
+    "$trial/runtime/tmp" "$trial/runtime/cache" "$trial/storage"
+getfacl -cp "$trial" "$trial/runtime" "$trial/storage"
+
 cp "$retained"/{launch.sh,sitecustomize.py,await_ready.sh,sampler.sh} "$trial/"
 chmod 0755 "$trial"/*.sh "$trial/sitecustomize.py"
 
@@ -276,6 +292,25 @@ if docker ps -a --filter "name=^${name}$" --format '{{.Names}}' | grep -qx "$nam
     echo "container name already in use: $name" >&2
     exit 1
 fi
+
+# GPU-free writability check with the launcher's identity and security flags
+# and its three writable binds. It must fail (non-zero, no ALL_MOUNTS_WRITABLE)
+# if the ACLs are missing.
+docker run --rm --pull never --network none --read-only --log-driver none \
+    --user 0:0 --group-add 1001 --cap-drop ALL \
+    --security-opt no-new-privileges --init --shm-size 128m \
+    --mount "type=bind,source=$trial/runtime,target=/work" \
+    --mount "type=bind,source=$trial/runtime/sglang-cache,target=/root/.cache/sglang" \
+    --mount "type=bind,source=$trial/storage,target=/storage" \
+    --entrypoint /bin/bash strix-halo-sglang:hicache-mission -euc '
+      for d in /work /work/sglang-cache /root/.cache/sglang /work/tmp /work/cache /storage; do
+        f="$d/.mount-write-check.$$"
+        printf "check %s\n" "$d" > "$f"
+        echo "writable $d"
+        rm "$f"
+      done
+      echo ALL_MOUNTS_WRITABLE
+    '
 
 # Explicitly fresh and empty; HICACHE_STORE overrides launch.sh's
 # $here/storage default for every seed/preflight/serve call below.
@@ -305,6 +340,12 @@ bash launch.sh preflight > preflight.log 2>&1
 grep 'PREFLIGHT OK' preflight.log
 ```
 
+`seed` is the same cap-dropped UID 0 container without GPU devices; with the
+ACL above it copies 645,550,080 bytes into `/work/sglang-cache` and leaves
+`/storage` empty. Without the ACL it stops at the first copy with
+`cp: cannot create directory '/work/sglang-cache/inductor': Permission
+denied`.
+
 Start the server in the background with this run's log, plus the host memory
 sampler, then wait for the validated `/server_info` readback rather than the
 early "ready to roll" line alone. `await_ready.sh` checks `fsched`, context
@@ -326,24 +367,46 @@ mounts, `--mem-fraction-static 0.985`, the 512 MiB staging budget, the full
 524,288-token pool, `--network none`, the un-published loopback `18038` and
 the launcher's 2-hour `timeout` wrapper stay exactly as retained.
 
-Stage the validator onto the `/work` mount, then run the arm you need. The
-short M1 disk arm can also use the tested host entry point from the
-repository: when `HICACHE_TRIAL_CONTAINER` is set, `HICACHE_STORAGE_DIR` is
-the **in-container** path (`/storage`), while `HICACHE_SERVER_LOG` is opened
-on the host, so give the host path of the same file:
+Stage the validator onto the `/work` mount once:
 
 ```sh
 set -euo pipefail
 install -m 0644 /home/llm/strix-halo-sglang/tests/live_hicache_short_parity.py \
     "$trial/runtime/live_hicache_short_parity.py"   # /work in the container
+```
 
+The `--disk` arms are separate alternatives, not a sequence: each one needs
+its own fresh empty `$trial/storage` and a server launched against it, and each
+leaves the store populated. Run exactly one per trial; start the sequence
+again with a new `$trial`/`$name` for another. The M1 short arm can also use
+the tested host entry point from the repository: when
+`HICACHE_TRIAL_CONTAINER` is set, `HICACHE_STORAGE_DIR` is the **in-container**
+path (`/storage`), while `HICACHE_SERVER_LOG` is opened on the host, so give
+the host path of the same file.
+
+M1 short disk arm (1,985 IDs), from the host:
+
+```sh
 cd /home/llm/strix-halo-sglang
 HICACHE_TRIAL_CONTAINER="$name" HICACHE_STORAGE_DIR=/storage \
 HICACHE_SERVER_LOG="$trial/runtime/server.log" \
     python3 tests/live_hicache_short_parity.py --disk \
     --out "$trial/disk-short.json" 2>&1 | tee "$trial/disk-short.client.log"
+```
 
-# M3 full arm, from inside the container with the staged script:
+M2 streamed 96k disk arm, from inside the container with the staged script:
+
+```sh
+docker exec -i -e HICACHE_STORAGE_DIR=/storage \
+    -e HICACHE_SERVER_LOG=/work/server.log "$name" \
+    python3 -B /work/live_hicache_short_parity.py --fixture 96k --disk \
+    --out /work/disk96.json --drain-timeout 900 \
+    2>&1 | tee "$trial/disk96.client.log"
+```
+
+M3 full-context disk arm, likewise from inside the container:
+
+```sh
 docker exec -i -e HICACHE_STORAGE_DIR=/storage \
     -e HICACHE_SERVER_LOG=/work/server.log "$name" \
     python3 -B /work/live_hicache_short_parity.py --fixture full --disk \
@@ -361,15 +424,24 @@ docker ps -a --filter "name=^${name}$" --format '{{.Names}}'   # empty
 ```
 
 That stops the new container and its `docker run` client and sampler. Keep
-`$trial` as evidence; delete only its `storage/` directory between runs if
-the space is needed. Never remove
-`~/scratch/hicache-full-m3.Ui1MpM/`, its store, the trial image or the
+`$trial` as evidence. A later arm needs an empty store and a new server:
+start again with a new `$trial`, or, if the space is needed, remove only this
+trial's populated `storage/` after its server has stopped and relaunch. Never
+remove `~/scratch/hicache-full-m3.Ui1MpM/`, its store, the trial image or the
 `/opt/llm` model/PLE/presharded assets to make room.
 
 The copy, rename, mount derivation, empty-store guard, readiness check and
-teardown blocks were exercised with a disposable scratch copy and stubbed
-container calls; the measured GPU results below are from the retained M3 run,
-not from a repeat launch.
+teardown blocks were previously exercised with a disposable scratch copy and
+stubbed container calls. On 2026-11-29 the fresh-mount permissions were also
+exercised on this host with the actual `strix-halo-sglang:hicache-mission`
+image and no GPU devices: the original `install -d -m 0755` sequence stopped
+`bash launch.sh seed` with `cp: cannot create directory
+'/work/sglang-cache/inductor': Permission denied`; with the UID-0 ACLs the
+same seed copied 645,550,080 bytes, and the GPU-free check created, wrote and
+removed a file on all six documented paths. The seed leaves `/storage` empty.
+Evidence: `~/scratch/hicache-mountcheck-20261129T180901Z-1666575/`
+(`seed-before.log`, `seed-after.log`, `mount-write-check.log`). The measured
+GPU results below are from the retained M3 run, not from a repeat launch.
 
 ### HiCache trial: short parity entry point (M1)
 
