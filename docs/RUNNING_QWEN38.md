@@ -232,16 +232,155 @@ Plain decode (MTP off) with these HiCache flags, another model, EAGLE3 or
 FROZEN_KV_MTP, and a non-unified tree all fail startup instead of entering
 the buffer-only lifecycle.
 
-### HiCache trial: short parity entry point (M1)
+### HiCache trial: retained on-host launcher and operator sequence
 
-With the private server running, the real-mode parity entry point sends the
-fixed 1,985-token fixture and checks cold A, cold B, then A with the device
-cache resident. The same script carries the other documented cases:
-`--fixture 8k` (bounded terminal-split check) and `--fixture 96k --disk`
-(streamed M2, below):
+The launcher, read-only PLE adapter and readiness check from the M3 run are
+retained verbatim at `~/scratch/hicache-full-m3.Ui1MpM/`:
+`launch.sh`, `sitecustomize.py`, `await_ready.sh` and `sampler.sh`. They are
+inputs to a private run, not repository files. Do not run the retained
+`launch.sh` in place: it derives every writable mount from its own directory
+(`$here/runtime` at `/work`, `$here/runtime/sglang-cache` and
+`${HICACHE_STORE:-$here/storage}` at `/storage`), and `await_ready.sh`
+hardcodes that run's container name, log path and `/server_info` output
+path. Running it again would overwrite the retained `runtime/server.log` and
+share its 6.4 GiB populated L3 store.
+
+Copy the four files into a new private directory, give the container a new
+name and point the readiness check at the new log and output. Run the blocks
+in this section in one shell session; the later ones reuse `$trial` and
+`$name`. The first block creates a fresh empty store and does not modify the
+retained directory, the model assets, the trial image or any other container:
 
 ```sh
-HICACHE_TRIAL_CONTAINER=<trial-container> \
+set -euo pipefail
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+trial="/home/llm/scratch/hicache-followup-${stamp}-$$"
+name="hicache-followup-${stamp}-$$"
+retained=/home/llm/scratch/hicache-full-m3.Ui1MpM
+
+install -d -m 0755 "$trial/runtime/sglang-cache" "$trial/runtime/tmp" \
+    "$trial/runtime/cache" "$trial/storage"
+cp "$retained"/{launch.sh,sitecustomize.py,await_ready.sh,sampler.sh} "$trial/"
+chmod 0755 "$trial"/*.sh "$trial/sitecustomize.py"
+
+# The retained scripts hardcode the M3 container name and that run's log and
+# /server_info paths; point the copies at this run instead.
+sed -i "s/^name=.*/name=$name/" "$trial/launch.sh"
+sed -i -e "s/^name=.*/name=$name/" \
+       -e "s|^log=.*|log=$trial/runtime/server.log|" \
+       -e "s|^out=.*|out=$trial/server_info.json|" "$trial/await_ready.sh"
+bash -n "$trial/launch.sh" && bash -n "$trial/await_ready.sh"
+
+docker image inspect strix-halo-sglang:hicache-mission > /dev/null
+if docker ps -a --filter "name=^${name}$" --format '{{.Names}}' | grep -qx "$name"; then
+    echo "container name already in use: $name" >&2
+    exit 1
+fi
+
+# Explicitly fresh and empty; HICACHE_STORE overrides launch.sh's
+# $here/storage default for every seed/preflight/serve call below.
+export HICACHE_STORE="$trial/storage"
+if [ -n "$(find "$HICACHE_STORE" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    echo "store not empty: $HICACHE_STORE" >&2
+    exit 1
+fi
+df -h "$trial" "$HICACHE_STORE"
+awk '/^MemAvailable:/{printf "MemAvailable %.2f GiB\n", $2/1048576}' /proc/meminfo
+```
+
+Only one trial may use the GPU at a time. The retained M3 run's lowest host
+`MemAvailable` was 13.32 GiB; leave the unchanged 10 GiB reserve and do not
+start another GPU workload alongside it. The `--fixture full` arm itself
+requires 18 GiB free on the store filesystem and bounds the finished
+namespace at 16 GiB.
+
+Seed the shared compiled caches, then preflight the exact read-only assets
+and resolved arguments. The retained preflight label still reads
+`96K PREFLIGHT OK`; the assertion is the same for every fixture:
+
+```sh
+cd "$trial"
+bash launch.sh seed > seed.log 2>&1
+bash launch.sh preflight > preflight.log 2>&1
+grep 'PREFLIGHT OK' preflight.log
+```
+
+Start the server in the background with this run's log, plus the host memory
+sampler, then wait for the validated `/server_info` readback rather than the
+early "ready to roll" line alone. `await_ready.sh` checks `fsched`, context
+262,144, `max_total_tokens` 524,288, EAGLE/NEXTN 3/1/4, `buffer_only`, file
+backend, `write_through` and metrics:
+
+```sh
+setsid nohup bash "$trial/launch.sh" serve > "$trial/runtime/server.log" 2>&1 \
+    < /dev/null &
+echo $! > "$trial/serve.pid"
+setsid nohup bash "$trial/sampler.sh" "$trial/memory.log" > /dev/null 2>&1 &
+echo $! > "$trial/sampler.pid"
+
+bash "$trial/await_ready.sh"   # writes $trial/server_info.json
+```
+
+The container name is the only launcher value this sequence changes. The
+mounts, `--mem-fraction-static 0.985`, the 512 MiB staging budget, the full
+524,288-token pool, `--network none`, the un-published loopback `18038` and
+the launcher's 2-hour `timeout` wrapper stay exactly as retained.
+
+Stage the validator onto the `/work` mount, then run the arm you need. The
+short M1 disk arm can also use the tested host entry point from the
+repository: when `HICACHE_TRIAL_CONTAINER` is set, `HICACHE_STORAGE_DIR` is
+the **in-container** path (`/storage`), while `HICACHE_SERVER_LOG` is opened
+on the host, so give the host path of the same file:
+
+```sh
+set -euo pipefail
+install -m 0644 /home/llm/strix-halo-sglang/tests/live_hicache_short_parity.py \
+    "$trial/runtime/live_hicache_short_parity.py"   # /work in the container
+
+cd /home/llm/strix-halo-sglang
+HICACHE_TRIAL_CONTAINER="$name" HICACHE_STORAGE_DIR=/storage \
+HICACHE_SERVER_LOG="$trial/runtime/server.log" \
+    python3 tests/live_hicache_short_parity.py --disk \
+    --out "$trial/disk-short.json" 2>&1 | tee "$trial/disk-short.client.log"
+
+# M3 full arm, from inside the container with the staged script:
+docker exec -i -e HICACHE_STORAGE_DIR=/storage \
+    -e HICACHE_SERVER_LOG=/work/server.log "$name" \
+    python3 -B /work/live_hicache_short_parity.py --fixture full --disk \
+    --out /work/disk-full.json --drain-timeout 1200 \
+    2>&1 | tee "$trial/disk-full.client.log"
+```
+
+The JSON lands in `$trial/runtime/` through the `/work` bind and the client
+log in `$trial/`. On completion, tear down only what this run owns:
+
+```sh
+kill "$(cat "$trial/sampler.pid")" 2>/dev/null || true
+docker stop -t 60 "$name"   # SIGTERM, graceful drain; --rm removes just this one
+docker ps -a --filter "name=^${name}$" --format '{{.Names}}'   # empty
+```
+
+That stops the new container and its `docker run` client and sampler. Keep
+`$trial` as evidence; delete only its `storage/` directory between runs if
+the space is needed. Never remove
+`~/scratch/hicache-full-m3.Ui1MpM/`, its store, the trial image or the
+`/opt/llm` model/PLE/presharded assets to make room.
+
+The copy, rename, mount derivation, empty-store guard, readiness check and
+teardown blocks were exercised with a disposable scratch copy and stubbed
+container calls; the measured GPU results below are from the retained M3 run,
+not from a repeat launch.
+
+### HiCache trial: short parity entry point (M1)
+
+With the private server running from the retained-launcher sequence above,
+the real-mode parity entry point sends the fixed 1,985-token fixture and
+checks cold A, cold B, then A with the device cache resident. The same script
+carries the other documented cases: `--fixture 8k` (bounded terminal-split
+check) and `--fixture 96k --disk` (streamed M2, below):
+
+```sh
+HICACHE_TRIAL_CONTAINER=<new-container-name> \
     python3 tests/live_hicache_short_parity.py --out parity.json
 ```
 
@@ -258,7 +397,7 @@ trial server (the drain is read from `/metrics`). Start with an empty
 instead of deleting anything:
 
 ```sh
-HICACHE_TRIAL_CONTAINER=<trial-container> HICACHE_STORAGE_DIR=/storage \
+HICACHE_TRIAL_CONTAINER=<new-container-name> HICACHE_STORAGE_DIR=/storage \
     python3 tests/live_hicache_short_parity.py --disk --out disk.json
 ```
 
@@ -337,21 +476,22 @@ SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912   # launcher env; resolved and
                                                 # reserved before the first pin
 ```
 
-No host port is published, so the client runs inside the private container:
+No host port is published, so the client runs inside the private container
+against the validator staged at `/work` by the retained-launcher sequence
+above:
 
 ```sh
 docker exec -i -e HICACHE_STORAGE_DIR=/storage -e HICACHE_SERVER_LOG=/work/server.log \
-    <trial-container> python3 -B /work/live_hicache_short_parity.py \
+    <new-container-name> python3 -B /work/live_hicache_short_parity.py \
     --fixture 96k --disk --out /work/disk96.json --drain-timeout 900
 ```
 
-Wait for the `The server is fired up and ready to roll!` line and then check
-`/server_info` before sending requests. The log's earlier
+`await_ready.sh` has already required the validated `/server_info` readback
+(`fsched`, NEXTN/EAGLE 3/1/4, context 262,144, effective 524,288 device KV
+tokens, `buffer_only`/`file`) before requests are sent. The log's earlier
 `post-warmup freeze_gc failed` connection refusal (loopback `/freeze_gc`
 before the server socket is up) is an observed transient on this launcher; the
-server still reaches readiness and no launcher change is needed. The
-readback must show `fsched`, NEXTN/EAGLE 3/1/4, context 262,144, effective
-524,288 device KV tokens and `buffer_only`/`file`.
+server still reaches readiness and no launcher change is needed.
 
 Measured on 2026-11-29 after the recurrent-endpoint fix (private trial,
 `--network none`, loopback `18038`, full 524,288-token device pool, fresh
@@ -426,11 +566,12 @@ The full-size case runs the unchanged fixture
 262,144 and the effective 524,288-token device KV pool (the same private
 serving shape as M2: `--hicache-size 0 --hicache-ratio 0.003`,
 `SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912`, `fsched`, real NEXTN 3/1/4,
-`buffer_only` + file). From inside the container:
+`buffer_only` + file). From inside the container, with the validator staged at
+`/work` by the retained-launcher sequence:
 
 ```sh
 docker exec -i -e HICACHE_STORAGE_DIR=/storage -e HICACHE_SERVER_LOG=/work/server.log \
-    <trial-container> python3 -B /work/live_hicache_short_parity.py \
+    <new-container-name> python3 -B /work/live_hicache_short_parity.py \
     --fixture full --disk --out /work/disk-full.json --drain-timeout 1200
 ```
 
