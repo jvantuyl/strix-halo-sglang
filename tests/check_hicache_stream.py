@@ -457,6 +457,14 @@ def test_deferred_write_window() -> None:
         f"windows={budget.windows_write}",
     )
     check(
+        "the resumed chain writes the span once, not twice",
+        [entry[0][0].keys for entry in env.controller.storage_ops.values()]
+        == [[h] for h in HASHES]
+        and pipeline.write_backlog_tokens_ == 0,
+        f"storage={len(env.controller.storage_ops)}"
+        f" backlog={pipeline.write_backlog_tokens_}",
+    )
+    check(
         "the deferred write releases staging, pin and lease once",
         kv_host.available_size() == kv_host.size
         and budget.leased_bytes == 0
@@ -477,6 +485,161 @@ def _restore_req():
     req = base.FakeReq()
     req.kv.holds_mamba = False
     return req
+
+
+def test_stalled_window_retry() -> None:
+    print("streamed write whose second window could not stage at the ack:")
+    env = base.make_pipeline(kv_pages=1)
+    pipeline = env.pipeline
+    budget = pipeline.staging_budget
+    beliefs = env.cache.storage_existence_cache
+    kv_host = env.pools[PoolName.KV].host_pool
+    pipeline.enqueue_backup_intent(NODE_ID)
+    pipeline.flush_pending_writes()
+    window_lease = budget.leased_bytes
+    ack = next(iter(pipeline.ongoing_write_through))
+    pipeline.finish_backup_ack(ack)
+    operation = next(iter(pipeline.ongoing_backup))
+    # The arena is busy when the first window's storage acks, which is the
+    # only place the second window can be launched from. Nothing is left in
+    # the flush queue, so the group has no retry unless the gate resumes it.
+    device_write = env.controller.write
+    env.controller.write = lambda *a, **kw: None
+    pipeline.finish_storage_write_ack(
+        operation, env.controller.storage_completed.get(operation)
+    )
+    env.controller.write = device_write
+    check(
+        "a window that cannot stage at the ack keeps its group and pin",
+        list(pipeline.streamed_backups) == [NODE_ID]
+        and pipeline.streamed_backups[NODE_ID].batch is None
+        and not pipeline.ongoing_write_through
+        and not pipeline.ongoing_backup
+        and budget.leased_bytes == 0
+        and pipeline.write_staged_tokens_ == 0
+        and env.cache.inc_lock_calls == 1
+        and env.cache.dec_lock_calls == 0,
+        f"groups={list(pipeline.streamed_backups)}"
+        f" batch={pipeline.streamed_backups[NODE_ID].batch}"
+        f" leased={budget.leased_bytes}",
+    )
+    check(
+        "the stalled window is out of the flush queue",
+        not pipeline.pending_write_queue,
+        str(list(pipeline.pending_write_queue)),
+    )
+    pipeline.flush_pending_writes()
+    check(
+        "the gate resumes the stalled window on its own",
+        pipeline.streamed_backups[NODE_ID].batch is not None
+        and len(pipeline.ongoing_write_through) == 1
+        and window_lease > 0
+        and budget.leased_bytes == window_lease,
+        f"batch={pipeline.streamed_backups[NODE_ID].batch}"
+        f" leased={budget.leased_bytes}",
+    )
+    for _ in range(64):
+        pipeline.flush_pending_writes()
+        while pipeline.ongoing_write_through:
+            ack = next(iter(pipeline.ongoing_write_through))
+            pipeline.finish_backup_ack(ack)
+        if pipeline.ongoing_backup:
+            op = next(iter(pipeline.ongoing_backup))
+            pipeline.finish_storage_write_ack(
+                op, env.controller.storage_completed.get(op)
+            )
+            continue
+        if not pipeline.streamed_backups:
+            break
+    else:
+        raise AssertionError("the stalled streamed write never resumed")
+    check(
+        "the retried chain stores every remaining window",
+        len(env.controller.storage_ops) == NUM_PAGES
+        and budget.windows_write == NUM_PAGES
+        and pipeline.write_staged_tokens_ == 0
+        and not pipeline.pending_write_queue
+        and not pipeline.streamed_backups
+        and not pipeline.inflight_backup_node_ids,
+        f"storage={len(env.controller.storage_ops)}"
+        f" windows={budget.windows_write}",
+    )
+    check(
+        "the retried chain publishes the full span and the tail recurrent",
+        beliefs.covers_all(PoolName.KV, HASHES, extra_cover=())
+        and beliefs.covers_all(PoolName.MAMBA, [HASHES[-1]], extra_cover=()),
+    )
+    check(
+        "the retried chain frees staging, lease and the single source pin",
+        kv_host.available_size() == kv_host.size
+        and budget.leased_bytes == 0
+        and env.cache.inc_lock_calls == 1
+        and env.cache.dec_lock_calls == 1,
+        f"free={kv_host.available_size()} leased={budget.leased_bytes}",
+    )
+    check(
+        "the retry is wired into the flush gate",
+        "if self.streamed_backups:\n"
+        "            self._resume_stalled_streamed_backups()\n"
+        "        if not self.pending_write_queue:"
+        in (base.ROOT / "srt/mem_cache/buffer_mode/pipeline.py").read_text(),
+    )
+
+
+def test_duplicate_intent_dropped() -> None:
+    print("a second intent for a node whose chain is already running:")
+    env = base.make_pipeline(kv_pages=1)
+    pipeline = env.pipeline
+    budget = pipeline.staging_budget
+    beliefs = env.cache.storage_existence_cache
+    pipeline.enqueue_backup_intent(NODE_ID)
+    pipeline.inflight_backup_node_ids.discard(NODE_ID)
+    pipeline.enqueue_backup_intent(NODE_ID)
+    check(
+        "both hits for the node are queued",
+        len(pipeline.pending_write_queue) == 2
+        and pipeline.write_backlog_tokens_ == 2 * NUM_PAGES * PAGE_SIZE,
+        f"queue={len(pipeline.pending_write_queue)}"
+        f" backlog={pipeline.write_backlog_tokens_}",
+    )
+    for _ in range(64):
+        pipeline.flush_pending_writes()
+        while pipeline.ongoing_write_through:
+            ack = next(iter(pipeline.ongoing_write_through))
+            pipeline.finish_backup_ack(ack)
+        if pipeline.ongoing_backup:
+            op = next(iter(pipeline.ongoing_backup))
+            pipeline.finish_storage_write_ack(
+                op, env.controller.storage_completed.get(op)
+            )
+            continue
+        if not pipeline.streamed_backups and not pipeline.pending_write_queue:
+            break
+    else:
+        raise AssertionError("the duplicate-intent write never drained")
+    check(
+        "the duplicate intent is dropped, not written twice",
+        [entry[0][0].keys for entry in env.controller.storage_ops.values()]
+        == [[h] for h in HASHES]
+        and budget.windows_write == NUM_PAGES
+        and not pipeline.pending_write_queue
+        and not pipeline.streamed_backups,
+        f"storage={len(env.controller.storage_ops)}"
+        f" windows={budget.windows_write}"
+        f" queue={len(pipeline.pending_write_queue)}",
+    )
+    check(
+        "both hits' backlog shares are released",
+        pipeline.write_backlog_tokens_ == 0
+        and pipeline.write_staged_tokens_ == 0
+        and not pipeline.inflight_backup_node_ids,
+        f"backlog={pipeline.write_backlog_tokens_}",
+    )
+    check(
+        "the span and its tail recurrent state are stored once",
+        beliefs.covers_all(PoolName.KV, HASHES, extra_cover=())
+        and beliefs.covers_all(PoolName.MAMBA, [HASHES[-1]], extra_cover=()),
+    )
 
 
 def test_failed_write_batch() -> None:
@@ -2043,6 +2206,8 @@ def main() -> int:
     try:
         test_windowed_write()
         test_deferred_write_window()
+        test_stalled_window_retry()
+        test_duplicate_intent_dropped()
         test_failed_write_batch()
         test_windowed_restore()
         test_budget_accounting()

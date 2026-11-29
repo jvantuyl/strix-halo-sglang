@@ -7,7 +7,7 @@ Dockerfile step and changes nothing: [patch_hicache_disk.py](patch_hicache_disk.
 asserts the production buffer-only fence admits only FULL and FULL+SWA, that
 the fsched guard still refuses HiCache, and that no trial exception leaked.
 
-The pin's buffer pipeline already staged SWA windows and sidecars, but four
+The pin's buffer pipeline already staged SWA windows and sidecars, but six
 pieces needed for a Mamba hybrid prefix were missing:
 
 1. **Per-pool write/ack beliefs.** Admission skipped a backup if the KV pages
@@ -74,6 +74,43 @@ pieces needed for a Mamba hybrid prefix were missing:
    insert walks the cached prefix again and the write-through backup fires;
    the tail free also stops above rows the tree owns instead of releasing
    them.
+6. **Terminal split at the last interior page.** A recurrent checkpoint is
+   only donated at a prefill extend end, and the pin ends a chunked request's
+   extend at `min(chunk budget, remaining)`. An already-chunked prompt whose
+   length is a page multiple therefore ends its last extend on the full
+   prompt, but a restore can only ask for `page_align(len - 1)`, one page
+   shorter, so no checkpoint existed at the only restorable endpoint (96,000
+   → 95,936 missing; the deepest was 95,232). `PrefillAdder` now routes both
+   seams through `_recurrent_terminal_split`: a chunk continuation with
+   remaining tokens in `add_chunked_req`, and admission of a restored request
+   whose batch reaches the prompt end in `_select_prefill_admission`. It caps
+   such an extend at the last strictly interior page boundary, leaving the
+   final 64 tokens as their own suffix chunk, and reports the capped chunk as
+   truncated so it is stashed and continued as usual. The helper is inert
+   unless the buffer-only fence in `unified_radix_cache.py` sets
+   `trial_recurrent_terminal_split` (MAMBA is a tree component), so the
+   ordinary path, one-forward prompts, non-aligned prompts, non-terminal
+   chunks and an already-at-boundary restored prefix keep the native chunk;
+   the requested prefix, the token grid and the recurrent reservation are
+   unchanged (the suffix is charged like any continuation).
+7. **A checkpoint publishes only at its capture depth.** The recurrent value
+   is a ping-pong slot whose contents are the state after some extend, but
+   the insert key is the page-aligned cache length, and the finished path
+   raises that key to the adopted prefix (item 5) while the donated state was
+   captured at the extend end. `InsertParams` now carries `mamba_seqlen`
+   (recorded next to the value in `MambaComponent.prepare_for_caching_req`),
+   `TreeComponent.verify_caching_value` is a no-op default, and
+   `_verify_recurrent_endpoint` runs at both insert sites after the final key
+   is settled (the finished clamp included) and before `insert`. A missing or
+   mismatched depth drops the value: an unfinished donation is freed, a
+   finished int8 copy is freed, and a finished non-int8 keep-slot index is
+   left to `cleanup_after_caching_req`, which now also frees the whole request
+   ping-pong buffer when the insert reports `mamba_exist`. The insert still
+   walks the key, so an already-owned node keeps its original state and its
+   write-through re-touch, and the KV-only leaf is never a complete hit
+   because a restore needs the checkpoint too. All pools still share one
+   `insert_params.key`, so target/draft KV and the QSA indexer write and ack
+   at the same endpoint as the checkpoint they are paired with.
 
 The CPU gate is one command that replays both profiles:
 
@@ -100,10 +137,29 @@ deferring without charge or reservation, bounded fallback, the one-time
 request-slot plus node-copy debit on a fresh staged hit, the redundant node
 copy freed only at the fill ack, and fsched eligibility/ownership including
 probe polling for a deferred candidate, the empty-auction path, and the
-continuing-chunk no-double-charge rule; and the finished-insert clamp, which
+continuing-chunk no-double-charge rule; the finished-insert clamp, which
 keeps an adopted prefix over a zero or shorter component floor, leaves an
 uncached request alone, and is wired only into `cache_finished_req` with the
-surrounding module definitions intact.
+surrounding module definitions intact; the terminal split helper (inert
+without the trial flag, and 96,000 → 95,936 and 8,192 → 8,128 with the final
+page as its own suffix, while non-terminal, non-aligned, one-forward and
+at-boundary requests keep the native chunk) and its two call sites; and the
+endpoint depth rule (matching depth published, deeper or absent depth
+rejected with only a donated or int8 copy freed, an existing node's state
+left intact, a KV-only commit, a full request-state release at cleanup, and
+both insert sites verifying after the key is settled and before the insert).
 
 Not covered here: GPU numerics of the restored state, and multi-window
 streaming. Both stay on the milestone's GPU gate.
+
+Live check of both fixes (2026-11-29, private `hicache-trial` container, full
+524,288-token pool, `--hicache-size 0 --hicache-ratio 0.003`,
+`SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912`): a bounded 8,192-token cold
+producer (an exact page multiple, so the terminal split has real work) stores
+128 KV pages, 6 recurrent states and 128 indexer pages (262 files,
+469,983,328 B, `backuped_tokens_total 8192`); `/flush_cache` keeps every file
+(`files_before == files_after == 262`) and the follow-up request reports
+`storage: 8128` with the cold arm's exact 24 IDs and 10 NEXTN verifications.
+The device arm reports `device: 8128` with the same IDs. The pinned staging
+peak stayed at 81,649,680 B and the read-lease high-water at 64,983,056 B,
+both under the cap, with zero refusals and zero leases after the drain.

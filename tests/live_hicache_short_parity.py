@@ -49,20 +49,28 @@ high-water must stay at or below the 512 MiB budget
 (`SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912`) and the post-drain lease
 and host-prefix counters must be zero.
 
-The restored token count is not the page-aligned span of the prompt: a
-restore can only land on a *recurrent* checkpoint, and the pipeline donates
-those at prefill extend ends. With `fsched` (which pins
-`chunked_prefill_size=2048`) and NEXTN reserving one 64-token page, extends
-end on multiples of 1,984 tokens, i.e. on 31-page boundaries. A 96,000-ID
-prompt can therefore prefetch at most `page_align(96,000 - 1) = 95,936`
-tokens (1,499 pages) and the deepest checkpoint at or below that span is
-`floor(95,936 / 1,984) * 1,984 = 95,232` tokens (1,488 pages). The store
-still holds all 1,500 KV page records because the cold prefill wrote every
-page it computed; only the 95,936-token *endpoint* is unreachable. Forcing
-that endpoint (a truncated re-send whose page-aligned insert depth is one
-page shallower than the state it donates) stores a checkpoint whose state is
-one page ahead of its key: a restore then returns wrong IDs, which is why
-this arm asserts the reachable checkpoint instead of the span.
+`--fixture 8k` is the bounded first check for the terminal split: 8,192 IDs
+(an exact page multiple) run cold, cold under a second salt, then the first
+salt again with the device cache resident, which must report
+`device: 8128, host: 0, storage: 0`. `--fixture 8k --disk` runs it against a
+fresh file store instead (cold, drain, private eviction, storage-only
+`storage: 8128`). The cold arm's 24 IDs are the oracle; there is no stored
+reference for this fixture.
+
+The restored token count is not arbitrary: a restore can only land on a
+*recurrent* checkpoint, and the pipeline donates those at prefill extend
+ends. With `fsched` (which pins `chunked_prefill_size=2048`) and NEXTN
+reserving one 64-token page, extends would end on multiples of 1,984 tokens
+(31-page boundaries), leaving a 96,000-ID prompt's page-aligned span
+`page_align(96,000 - 1) = 95,936` without a checkpoint. The trial's terminal
+split therefore caps an already-chunked, page-aligned prompt at the last
+strictly interior page boundary, so the final 64 tokens run as their own
+suffix and the extend ends at 95,936, exactly the span. The cold arm writes
+all 1,500 KV page records (the pages it computed) and a checkpoint at every
+extend end; the restored arm must report `storage: 95,936`. A checkpoint
+captured at a deeper extend end is never published at a shallower insertion
+key (that would key a state one page ahead of its depth), so an unreachable
+endpoint shows up as a shorter restore rather than wrong IDs.
 """
 from __future__ import annotations
 
@@ -88,22 +96,41 @@ FIXTURES = {
         "length": 1985,
         "span_end": 1984,
         "chunk_grid": 1984,
+        "endpoint_page": 64,
         "expected_cached": 1984,
         "kv_pages": 31,
         "reference": REFERENCE,
     },
+    # Bounded M2 first check: 8,192 IDs (an exact page multiple). The
+    # terminal split puts the last 64 tokens in their own suffix, so the
+    # checkpoint exists at the page-aligned span 8,128 and both the device
+    # and disk arms must hit exactly there; a cold run of the same fixture is
+    # the ID oracle (no stored reference). The cold prefill computes all 128
+    # KV pages.
+    "8k": {
+        "seed": 8192,
+        "length": 8192,
+        "span_end": 8128,
+        "chunk_grid": 1984,
+        "endpoint_page": 64,
+        "expected_cached": 8128,
+        "kv_pages": 128,
+        "reference": None,
+    },
     # M2: 96,000 IDs. The page-aligned prefetch span is
-    # page_align(96,000 - 1) = 95,936 tokens, but a restore must land on a
-    # donate point: prefill extends end on the fsched chunk grid (1,984
-    # tokens = 31 pages), so the deepest exact checkpoint below the span is
-    # 1,488 pages = 95,232 tokens. The cold run still writes all 1,500 KV
-    # page records (1,500 * 851,968 B) plus one checkpoint per extend end.
+    # page_align(96,000 - 1) = 95,936 tokens. The trial's terminal split caps
+    # an already-chunked, page-aligned prompt at the last strictly interior
+    # page boundary, so the last 64 tokens run as their own suffix and the
+    # extend ends at 95,936, which is both the span and a donate point. The
+    # cold run writes all 1,500 KV page records (1,500 * 851,968 B) plus one
+    # checkpoint per extend end.
     "96k": {
         "seed": 96000,
         "length": 96000,
         "span_end": 95936,
         "chunk_grid": 1984,
-        "expected_cached": 95232,
+        "endpoint_page": 64,
+        "expected_cached": 95936,
         "kv_pages": 1500,
         "reference": None,
     },
@@ -386,22 +413,23 @@ def disk_arm(args, fixture: str) -> tuple[dict, list[str]]:
         "prompt_sha256": hashlib.sha256(
             json.dumps(prompt_ids, separators=(",", ":")).encode()
         ).hexdigest(),
-        # The restore endpoint is a recurrent checkpoint, not the page-aligned
-        # span: extends end on the chunk grid, so the deepest restorable end is
-        # the largest grid multiple at or below the span.
+        # The restore endpoint is a recurrent checkpoint, not just the
+        # page-aligned span: it must be a page multiple at or below the span
+        # whose capture depth is that same key.
         "endpoint": {
             "span_end": spec["span_end"],
             "chunk_grid": spec["chunk_grid"],
+            "endpoint_page": spec["endpoint_page"],
             "restorable": expected_cached,
             "reachable": expected_cached
-            == (spec["span_end"] // spec["chunk_grid"]) * spec["chunk_grid"],
+            == (spec["span_end"] // spec["endpoint_page"]) * spec["endpoint_page"],
         },
     }
     if not result["endpoint"]["reachable"]:
         problems.append(
-            f"fixture endpoint {expected_cached} is not on the "
-            f"{spec['chunk_grid']}-token chunk grid below the "
-            f"{spec['span_end']}-token span"
+            f"fixture endpoint {expected_cached} is not the page-aligned "
+            f"({spec['endpoint_page']}) span below the {spec['span_end']}-token "
+            "prompt"
         )
 
     # The budget must be resolved before the first request: its limit is read
@@ -772,27 +800,31 @@ def main() -> int:
         )
         return 0
 
-    if args.fixture != "short":
+    if args.fixture not in ("short", "8k"):
         print(
             f"--fixture {args.fixture} has no device-hit parity arm; use --disk",
             flush=True,
         )
         return 2
 
+    spec = FIXTURES[args.fixture]
     arms = {}
     for salt, label, cached in (
         ("parity-a", "cold_a", 0),
         ("parity-b", "cold_b", 0),
-        ("parity-a", "device_a", FIXTURES["short"]["expected_cached"]),
+        ("parity-a", "device_a", spec["expected_cached"]),
     ):
         row, arm_problems = request(
-            salt, cached, label, args.salt_prefix, prompt_ids, REFERENCE
+            salt, cached, label, args.salt_prefix, prompt_ids, spec["reference"]
         )
         arms[label] = row
         problems.extend(f"{label}: {p}" for p in arm_problems)
 
-    if arms["device_a"]["cached_tokens_details"].get("device") != 1984:
-        problems.append("device_a: cached_tokens_details.device != 1984")
+    device_cached = spec["expected_cached"]
+    if arms["device_a"]["cached_tokens_details"].get("device") != device_cached:
+        problems.append(
+            f"device_a: cached_tokens_details.device != {device_cached}"
+        )
     for label in ("cold_a", "cold_b"):
         details = arms[label]["cached_tokens_details"]
         if any(int(details.get(tier, 0)) for tier in ("device", "host", "storage")):
@@ -826,16 +858,17 @@ def main() -> int:
 
     result = {
         "fixture": {
-            "name": "short",
+            "name": args.fixture,
             "input_ids": (
-                "random.Random(1771).choices(range(256, 12000), k=1985)"
+                f"random.Random({spec['seed']}).choices(range(256, 12000), "
+                f"k={spec['length']})"
             ),
             "prompt_sha256": prompt_sha256,
             "sampling_seed": 1234,
             "temperature": 0,
             "max_new_tokens": 24,
         },
-        "reference_sha256": REFERENCE,
+        "reference_sha256": spec["reference"],
         "server_info": server,
         "arms": arms,
         "first_differences": comparisons,
@@ -849,8 +882,9 @@ def main() -> int:
         print("PARITY FAIL: " + "; ".join(problems), flush=True)
         return 1
     print(
-        "PARITY OK: cold/cold/device IDs match the native reference; "
-        "cached 0/0/1984",
+        "PARITY OK: cold/cold/device IDs match"
+        + (" the native reference" if spec["reference"] else " each other")
+        + f"; cached 0/0/{device_cached}",
         flush=True,
     )
     return 0

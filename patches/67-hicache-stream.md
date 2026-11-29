@@ -132,7 +132,21 @@ windowed path for spans that do not:
    on its own prefetch never does, so without the kick the restore sat in phase
    `load` until the client's 900 s timeout;
    (e) an aborted stream marks the fetched prefix released, so a late window
-   ack releases only the tail instead of freeing the prefix twice.
+   ack releases only the tail instead of freeing the prefix twice;
+   (f) a window that cannot take staging *at its predecessor's ack* is
+   resumed by `flush_pending_writes`: the ack path used to ignore
+   `_launch_stream_batch`'s `False`, which left the group with no batch, no
+   lease and no queue head, so its remaining windows never launched. The
+   node's span stayed short in the store (a page-aligned 8,192-token node
+   stored only 7,616 tokens) and the group's source pin kept `is_idle` false
+   forever, which made `/flush_cache` time out. The gate now launches any
+   group without a batch before it looks at the write queue;
+   (g) one window per group in flight: a second intent queued for a node whose
+   chain already runs is dropped at the gate (its own backlog share released;
+   the group that charged that node's span keeps its share), and
+   `_launch_stream_batch` itself refuses to stage beside an in-flight window.
+   Before this the head waited behind the chain's staging (the gate's live
+   cap) and then wrote the whole span a second time.
    Diagnostics the trial needed are kept: the restore plan (tokens, pages,
    window, aux pages, matched tokens, query hit), one line per submitted and
    copied window, a throttled deferral count, and a throttled state dump with
@@ -145,7 +159,7 @@ TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk
 ```
 
 Its trial replay now runs both focused files, `tests/check_hicache_disk.py`
-(124 checks, patch 66) and `tests/check_hicache_stream.py` (165 checks, this
+(152 checks, patch 66) and `tests/check_hicache_stream.py` (177 checks, this
 patch). The stream test drives a real `HiCacheFile` store in a temporary
 directory and loads the patched modules by path, so it needs no GPU and no
 SGLang runtime. It covers: a three-window write (one D2H/storage write/free
@@ -181,7 +195,11 @@ completed windows counted), a write window that cannot allocate a staging
 slot (the group, queue head, source pin and pending beliefs stay put and every
 window is stored once the arena frees), a short arena between windows (the next
 window defers without settling, holding no lease, and the deferral restarts
-exactly the missing window), an abort while a window read is in flight (nothing
+exactly the missing window), a window deferred at its predecessor's storage
+ack (the group and its source pin stay, the gate alone resumes it, and every
+window plus the tail recurrent state is stored once), a second intent for a
+node whose chain is already running (both hits' backlog shares released, the
+span written once), an abort while a window read is in flight (nothing
 published, lease and occupied span returned, the late ack draining exactly
 once, the retry reusing the same slots), the pre-pin wiring order in the
 assembler, and the stats/Prometheus readback.
@@ -194,16 +212,32 @@ Live qualification (2026-11-29, private `hicache-trial` container, full
 place, and the storage-only follow-up restored through 62 read windows in
 4.8 s with the same 24 IDs and 12 NEXTN verifications. Pinned peak stayed at
 81,649,680 B and the lease high-water at 79,466,512 B, both under the cap;
-post-drain host usage, leases and refusals were zero. The restored token count
-is 95,232, the deepest recurrent checkpoint the pipeline can name for that
-prompt: recurrent states are donated at prefill extend ends, fsched pins
-`chunked-prefill-size 2048` and NEXTN reserves a page, so extends end on
-1,984-token boundaries and the 95,936-token page-aligned span
-(`page_align(96,000 - 1)`) has no checkpoint. Forcing one is worse than
-missing it: a truncated re-send stores a checkpoint whose recurrent state is
-one page deeper than its key, and the next restore returns degenerate,
+post-drain host usage, leases and refusals were zero. That run restored
+95,232 tokens, the deepest recurrent checkpoint the pre-split pipeline could
+name for that prompt: recurrent states are donated at prefill extend ends,
+fsched pins `chunked-prefill-size 2048` and NEXTN reserves a page, so extends
+ended on 1,984-token boundaries and the 95,936-token page-aligned span
+(`page_align(96,000 - 1)`) had no checkpoint. Patch 66's terminal split now
+ends an aligned chunked prompt's last extend at that span and its depth rule
+refuses to publish a checkpoint captured deeper than its insertion key, so
+re-measure this arm with M2 and expect `storage: 95936` (one more recurrent
+state in the store). Without the split, forcing the endpoint is worse than
+missing it: a truncated re-send stored a checkpoint whose recurrent state was
+one page deeper than its key, and the next restore returned degenerate,
 non-matching IDs (measured, then removed).
 
 Not covered here: GPU numerics of the restored windows and SWA-only read
 windows (the trial target is a FULL+recurrent hybrid; the window path reuses
 the component staging untouched).
+
+Corrections (f) and (g) were found and verified on a bounded private 8,192-token
+cold producer instead of the 96k arm (2026-11-29, same serving shape, fresh
+store, full 524,288-token pool): before the fix the store held 119 KV pages
+(7,616 tokens) for a 128-page span and `/flush_cache` timed out with HTTP 400
+because the stranded group kept `is_idle` false; after it the store holds 128
+KV + 128 indexer + 6 recurrent records, `/flush_cache` returns
+"Cache flushed" with every file intact, and the storage-only follow-up
+restores `storage: 8128` with the cold arm's exact 24 IDs. Each node's write
+still streams through 8 windows, the pinned peak stays at 81,649,680 B, the
+read path's lease high-water is 64,983,056 B, and leases/refusals are zero
+after the drain.

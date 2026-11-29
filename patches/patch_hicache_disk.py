@@ -65,8 +65,9 @@ def insert_before(path: Path, anchor: str, body: str) -> None:
 
 def patch_production(root: Path) -> None:
     """Assert the production guards are intact; change nothing."""
-    cache = root / "python/sglang/srt/mem_cache/unified_radix_cache.py"
-    scheduler = root / "python/sglang/srt/managers/scheduler.py"
+    src = root / "python/sglang/srt"
+    cache = src / "mem_cache/unified_radix_cache.py"
+    scheduler = src / "managers/scheduler.py"
     text = cache.read_text()
     expected = "            supported = {ComponentType.FULL, ComponentType.SWA}"
     if expected not in text:
@@ -75,6 +76,20 @@ def patch_production(root: Path) -> None:
         )
     if "ComponentType.MAMBA}" in text:
         raise SystemExit(f"production tree unexpectedly admits Mamba: {cache}")
+    for leaked in (
+        "trial_recurrent_terminal_split",
+        "_verify_recurrent_endpoint",
+        "mamba_seqlen",
+    ):
+        for path in (
+            cache,
+            src / "mem_cache/base_prefix_cache.py",
+            src / "mem_cache/unified_cache/components/base.py",
+            src / "mem_cache/unified_cache/components/mamba.py",
+            src / "managers/schedule_policy.py",
+        ):
+            if leaked in path.read_text():
+                raise SystemExit(f"trial recurrent ownership leaked: {leaked} in {path}")
     sched = scheduler.read_text()
     if "and not self.enable_hierarchical_cache and not self.enable_hisparse" not in sched:
         raise SystemExit(f"production fsched guard changed unexpectedly: {scheduler}")
@@ -257,6 +272,109 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
             return []
         return [(PoolName.MAMBA, self.node_copy.device_indices)]
 '''
+    )
+
+    # ---- recurrent endpoint ownership: publish only at the capture depth ----
+    # A recurrent snapshot is only valid at the sequence length whose forward
+    # captured it. Two paths can otherwise publish it at another key: the
+    # finished-request clamp raises the insert key to an adopted prefix that no
+    # forward captured state at, and a component floor can shorten the key
+    # below the tracked depth. Neither may relabel the state. Record the
+    # captured depth next to the value and reject the value when the final
+    # page-aligned insertion key differs; the insert itself still runs, so the
+    # write-through hit-check and backup of an already-owned node are kept.
+    prefix_cache = src / "mem_cache/base_prefix_cache.py"
+    patch_file(
+        prefix_cache,
+        (
+            "    # Mamba specific\n"
+            "    mamba_value: Optional[torch.Tensor] = None\n",
+            "    # Mamba specific\n"
+            "    mamba_value: Optional[torch.Tensor] = None\n"
+            "    # Sequence length the recurrent snapshot above was captured at.\n"
+            "    # It is publishable only at an insertion key of that depth.\n"
+            "    mamba_seqlen: Optional[int] = None\n",
+        ),
+    )
+    patch_file(
+        base,
+        (
+            "    def floor_cache_len(self, cache_len: int) -> int:\n"
+            '        """Constrain the combined effective cache length after every\n'
+            "        component's `prepare_for_caching_req` truncation has been min'd.\"\"\"\n"
+            "        return cache_len\n",
+            "    def floor_cache_len(self, cache_len: int) -> int:\n"
+            '        """Constrain the combined effective cache length after every\n'
+            "        component's `prepare_for_caching_req` truncation has been min'd.\"\"\"\n"
+            "        return cache_len\n"
+            "\n"
+            "    def verify_caching_value(\n"
+            "        self, params: InsertParams, key_len: int, *, is_finished: bool\n"
+            "    ) -> None:\n"
+            '        """Drop a prepared value that was not captured at ``key_len``.\n'
+            "\n"
+            "        Called after every component floor and the finished-request\n"
+            "        clamp have settled the final page-aligned insertion key, and\n"
+            "        before the insert. The default component keeps its value.\n"
+            '        """\n'
+            "        return None\n",
+        ),
+    )
+    patch_file(
+        mamba,
+        (
+            "        if is_finished:\n"
+            "            if cache_len is None:\n"
+            "                cache_len = 0\n",
+            "        # The snapshot is only valid at this depth; the cache compares it\n"
+            "        # with the final page-aligned key before the insert.\n"
+            "        insert_params.mamba_seqlen = cache_len\n"
+            "        if is_finished:\n"
+            "            if cache_len is None:\n"
+            "                cache_len = 0\n",
+        ),
+        (
+            "    def cleanup_after_caching_req(\n",
+            "    def verify_caching_value(\n"
+            "        self, params: InsertParams, key_len: int, *, is_finished: bool\n"
+            "    ) -> None:\n"
+            '        """Publish the recurrent checkpoint only where it was captured.\n'
+            "\n"
+            "        ``params.mamba_seqlen`` is the tracked depth the snapshot was\n"
+            "        taken at (None when no checkpoint was tracked). The finished\n"
+            "        insert is clamped to the adopted prefix so its write-through\n"
+            "        hit-check can run, but the clamp must not relabel the current\n"
+            "        request state at that shorter key. A mismatch drops the value:\n"
+            "        the request keeps its own state, the insert publishes KV only,\n"
+            "        and a restore still requires a checkpoint at the key.\n"
+            '        """\n'
+            "        if params.mamba_value is None:\n"
+            "            return\n"
+            "        if params.mamba_seqlen == key_len:\n"
+            "            return\n"
+            "        if not is_finished or self.int8_ckpt_pool is not None:\n"
+            "            # Unfinished inserts donated a fresh pool slot; the finished\n"
+            "            # int8 path committed a copy. The finished non-int8 value is\n"
+            "            # the request's own keep-slot index, released by cleanup.\n"
+            "            self._free_mamba_value(params.mamba_value)\n"
+            "        params.mamba_value = None\n"
+            "        params.mamba_seqlen = None\n"
+            "\n"
+            "    def cleanup_after_caching_req(\n",
+        ),
+        (
+            "        assert params.mamba_value is not None\n"
+            "        if is_new_leaf:\n",
+            "        if params.mamba_value is None:\n"
+            "            # No recurrent checkpoint was captured at this insertion key:\n"
+            "            # publish the KV-only leaf. A restore requires the checkpoint\n"
+            "            # too, so such a node is never a complete hit. Report the\n"
+            "            # value as unused so cleanup releases the request's own\n"
+            "            # state instead of keeping a slot the tree never took.\n"
+            "            result.mamba_exist = True\n"
+            "            return\n"
+            "        if is_new_leaf:\n",
+        ),
     )
 
     # ---- storage_prefetch.py: plan carries the staged recurrent slot ----
@@ -755,7 +873,25 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
             "            # load-back carries the recurrent checkpoint through a\n"
             "            # component context, and admission charges the request and\n"
             "            # node-copy slots via req.mamba_host_hit_length.\n"
-            "            supported = {ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA}\n",
+            "            supported = {ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA}\n"
+            "            # Trial recurrent endpoints: a terminal prefill chunk is capped\n"
+            "            # at the last strictly interior tree page, so the checkpoint it\n"
+            "            # donates and the radix key a restore can match are the same\n"
+            "            # depth. Only the audited buffer-only recurrent stack has a\n"
+            "            # Mamba checkpoint channel to align.\n"
+            "            self.trial_recurrent_terminal_split = (\n"
+            "                ComponentType.MAMBA in self.tree_components\n"
+            "            )\n",
+        ),
+    )
+    patch_file(
+        cache,
+        (
+            '        self.host_memory_mode = "cache"\n',
+            '        self.host_memory_mode = "cache"\n'
+            "        # Set by the trial buffer-only fence below; the ordinary path and\n"
+            "        # every non-recurrent stack keep the pin's prefill geometry.\n"
+            "        self.trial_recurrent_terminal_split = False\n",
         ),
     )
 
@@ -806,6 +942,67 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
             "            )\n"
             "\n"
             "            # Truncate if needed; the tail free is deferred and batched with\n",
+        ),
+    )
+
+    # ---- unified_radix_cache.py: verify the recurrent value's key depth ----
+    # Both insert paths settle the final page-aligned key after the component
+    # floors (and, on finish, after the adopted-prefix clamp). A recurrent
+    # value captured at another depth must not be published at that key.
+    patch_file(
+        cache,
+        (
+            "class _OngoingWriteThrough(NamedTuple):\n",
+            "def _verify_recurrent_endpoint(\n"
+            "    components, insert_params: InsertParams, key_len: int, *, is_finished: bool\n"
+            ") -> None:\n"
+            '    """Drop component values captured away from the final insertion key.\n'
+            "\n"
+            "    The recurrent checkpoint in ``insert_params`` was captured by a\n"
+            "    forward at one sequence length. The finished-request clamp can raise\n"
+            "    the insertion key to an adopted prefix that no forward captured\n"
+            "    state at, and a component floor can shorten it below the tracked\n"
+            "    depth. Publishing either at the other key restores a state from the\n"
+            "    wrong position, so each component drops its own value. The insert\n"
+            "    still runs: the write-through hit-check and the backup of an\n"
+            "    already-owned node are unchanged, and a KV-only node is never a\n"
+            "    complete hit because a restore requires the checkpoint too.\n"
+            '    """\n'
+            "    for comp in components:\n"
+            "        comp.verify_caching_value(\n"
+            "            insert_params, key_len, is_finished=is_finished\n"
+            "        )\n"
+            "\n"
+            "\n"
+            "class _OngoingWriteThrough(NamedTuple):\n",
+        ),
+        (
+            "            values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)\n"
+            "\n"
+            "            insert_params.key = radix_key\n",
+            "            values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)\n"
+            "            _verify_recurrent_endpoint(\n"
+            "                self._components_tuple,\n"
+            "                insert_params,\n"
+            "                page_aligned_len,\n"
+            "                is_finished=True,\n"
+            "            )\n"
+            "\n"
+            "            insert_params.key = radix_key\n",
+        ),
+        (
+            "        values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)\n"
+            "\n"
+            "        insert_params.key = radix_key\n",
+            "        values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)\n"
+            "        _verify_recurrent_endpoint(\n"
+            "            self._components_tuple,\n"
+            "            insert_params,\n"
+            "            page_aligned_len,\n"
+            "            is_finished=False,\n"
+            "        )\n"
+            "\n"
+            "        insert_params.key = radix_key\n",
         ),
     )
 
@@ -874,6 +1071,90 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
             "                if pipeline is not None:\n"
             "                    pipeline.defer_staged_admission(req, \"mamba\")\n"
             "                return AddReqResult.NO_TOKEN\n",
+        ),
+    )
+
+    # ---- schedule_policy.py: cap a terminal prefill at the interior page ----
+    # The trial tree's recurrent checkpoint lives at the prefill extend end,
+    # while the largest span a restore can match is page_align(len - 1). A
+    # page-aligned prompt that finishes prefill on that boundary therefore has
+    # no checkpoint at the page a restore asks for. Cap the already-chunked or
+    # restored terminal prefill one page early and run that suffix as its own
+    # forward: the donation then lands exactly on the matchable insertion key.
+    # The first chunk of a fresh prompt (empty prefix) keeps the native shape,
+    # as does a non-aligned prompt, which already ends below the boundary.
+    patch_file(
+        policy,
+        (
+            "    def add_chunked_req(self, req: Req):\n",
+            "    def _recurrent_terminal_split(\n"
+            "        self, req: Req, prefix_len: int, new_len: int\n"
+            "    ) -> int:\n"
+            '        """Reserve the last strictly interior tree page of a terminal prefill.\n'
+            "\n"
+            "        Only the trial recurrent stack opts in ``trial_recurrent_terminal_\n"
+            "        split``. A prompt that ends on a page multiple would otherwise\n"
+            "        capture its checkpoint at the extend end while the insert/restore\n"
+            "        key is one page shorter. A non-terminal chunk, a non-aligned prompt\n"
+            "        and a prefix that already reaches the boundary are unchanged.\n"
+            '        """\n'
+            "        cache = self.tree_cache\n"
+            "        if not getattr(cache, \"trial_recurrent_terminal_split\", False):\n"
+            "            return new_len\n"
+            "        if prefix_len <= 0 or new_len <= 0:\n"
+            "            return new_len\n"
+            "        total = len(req.full_untruncated_fill_ids)\n"
+            "        if prefix_len + new_len != total:\n"
+            "            return new_len\n"
+            "        if total % self.page_size:\n"
+            "            return new_len\n"
+            "        interior = (total - self.page_size) - prefix_len\n"
+            "        if interior <= 0:\n"
+            "            return new_len\n"
+            "        return min(new_len, interior)\n"
+            "\n"
+            "    def add_chunked_req(self, req: Req):\n",
+        ),
+        (
+            "        if _rem_tokens is None:\n"
+            "            return req\n"
+            "        truncated = cand_extend_input_len > _rem_tokens\n"
+            "        new_len = min(cand_extend_input_len, _rem_tokens)\n"
+            "        req.set_extend_range(len(req.prefix_indices), len(req.prefix_indices) + new_len)\n",
+            "        if _rem_tokens is None:\n"
+            "            return req\n"
+            "        new_len = min(cand_extend_input_len, _rem_tokens)\n"
+            "        new_len = self._recurrent_terminal_split(\n"
+            "            req, len(req.prefix_indices), new_len\n"
+            "        )\n"
+            "        truncated = new_len < cand_extend_input_len\n"
+            "        req.set_extend_range(len(req.prefix_indices), len(req.prefix_indices) + new_len)\n",
+        ),
+        (
+            "        if (verdict := self._check_prefill_tile_budget(tile_tokens)) is not None:\n"
+            "            return verdict\n"
+            "\n"
+            "        return _PrefillAdmission(prefix_len, extend_len, max_new_tokens, is_chunked)\n",
+            "        if (\n"
+            "            not is_chunked\n"
+            "            and not has_chunked_req\n"
+            "            and self.rem_chunk_tokens is not None\n"
+            "        ):\n"
+            "            # A restored or continuing prefix can reach a terminal prefill\n"
+            "            # in one pass; keep the same interior-page reservation.\n"
+            "            split_len = self._recurrent_terminal_split(\n"
+            "                req, prefix_len, extend_len\n"
+            "            )\n"
+            "            if split_len < extend_len:\n"
+            "                extend_len = split_len\n"
+            "                is_chunked = True\n"
+            "                max_new_tokens = 0\n"
+            "                tile_tokens = extend_len\n"
+            "\n"
+            "        if (verdict := self._check_prefill_tile_budget(tile_tokens)) is not None:\n"
+            "            return verdict\n"
+            "\n"
+            "        return _PrefillAdmission(prefix_len, extend_len, max_new_tokens, is_chunked)\n",
         ),
     )
 

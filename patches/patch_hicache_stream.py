@@ -491,6 +491,7 @@ class _StreamedBackup(msgspec.Struct):
     next_range: int
     lock_params: DecLockRefParams
     batch: Optional[_StreamedBackupBatch]
+    charge_intent: object
 
 
 class _StreamedRestore(msgspec.Struct):
@@ -651,6 +652,30 @@ ENQUEUE_NEW = """        stream_pages = self._backup_stream_pages(snapshot, inte
         intent = _UnifiedBackupIntent(snapshot=snapshot, stream_pages=stream_pages)
         self.pending_write_queue.append(intent)"""
 
+STREAM_DUP_OLD = '''            state = states[snapshot.node_id]
+            intent_tokens = len(snapshot.hash_values) * self._cache.page_size
+            if not self._backup_parent_covered(state):
+'''
+
+STREAM_DUP_NEW = '''            state = states[snapshot.node_id]
+            intent_tokens = len(snapshot.hash_values) * self._cache.page_size
+            if snapshot.node_id in self.streamed_backups:
+                # The running chain already owns this node's span: its
+                # windows launch from their acks and the gate resumes a
+                # stalled one, so a second intent for the same node is
+                # already satisfied. Dropping it here also keeps the head
+                # from waiting out the whole chain (its staging holds the
+                # gate above the live cap) and then writing the span again.
+                group = self.streamed_backups[snapshot.node_id]
+                self.pending_write_queue.popleft()
+                if group.charge_intent is not intent:
+                    # The group charged its own intent's backlog at launch;
+                    # a second intent's share is still counted.
+                    self.write_backlog_tokens_ -= intent_tokens
+                continue
+            if not self._backup_parent_covered(state):
+'''
+
 FLUSH_OLD = """            device_value, comp_xfers = self._cache.tree_core.build_backup_spec(
                 snapshot.node_id
             )
@@ -738,6 +763,38 @@ FINISH_ACK_NEW = """        entry = self.ongoing_write_through.pop(ack_id)
             # rows must stay alive until the last batch's D2H completes.
             self._cache.dec_lock_ref(snapshot.node_id, entry.lock_params)
 """
+
+FLUSH_RESUME_OLD = '''    def flush_pending_writes(self) -> None:
+        """Launch D2H transfers for admitted intents, head-of-line: device
+        locks and staging slots are taken only here, when capacity allows."""
+        if not self.pending_write_queue:
+            return
+'''
+
+FLUSH_RESUME_NEW = '''    def _resume_stalled_streamed_backups(self) -> None:
+        """Launch the next window of a streamed group that lost its retry.
+
+        Each window launches from its predecessor's storage ack. If the host
+        pools were busy at that moment, the ack leaves the group with no
+        batch, no lease and no queue head, so nothing would ever launch its
+        remaining windows: the tail of that node's span stays out of the
+        store and `is_idle` (which waits on the group's source pin) never
+        clears. The flush gate is the retry point.
+        """
+        for group in list(self.streamed_backups.values()):
+            if group.batch is not None:
+                continue
+            if not self._launch_stream_batch(group):
+                break
+
+    def flush_pending_writes(self) -> None:
+        """Launch D2H transfers for admitted intents, head-of-line: device
+        locks and staging slots are taken only here, when capacity allows."""
+        if self.streamed_backups:
+            self._resume_stalled_streamed_backups()
+        if not self.pending_write_queue:
+            return
+'''
 
 STORAGE_ACK_OLD = """    def finish_storage_write_ack(self, operation_id: int) -> None:
         \"\"\"Storage write acked (rank-synced drain): free the entry's staging
@@ -897,6 +954,7 @@ WRITE_METHODS = '''    # ---- streamed backup (intent larger than the write wind
             next_range=0,
             lock_params=cache.inc_lock_ref(snapshot.node_id).to_dec_params(),
             batch=None,
+            charge_intent=intent,
         )
         self.streamed_backups[snapshot.node_id] = group
         self.write_backlog_tokens_ -= pages * page
@@ -909,6 +967,11 @@ WRITE_METHODS = '''    # ---- streamed backup (intent larger than the write wind
         snapshot = group.snapshot
         page = cache.page_size
         node_id = snapshot.node_id
+        if group.batch is not None:
+            # One window per group in flight: its storage ack (or the flush
+            # gate) launches the next. A second intent queued for the same
+            # node must not stage a window beside the in-flight one.
+            return True
         if group.next_range >= len(group.ranges):
             return self._finish_stream_group(group, True)
         first, end = group.ranges[group.next_range]
@@ -1892,6 +1955,8 @@ TRIAL_PIPELINE_EDITS = [
     (IDLE_OLD, IDLE_NEW),
     (ENQUEUE_OLD, ENQUEUE_NEW),
     (FLUSH_OLD, FLUSH_NEW),
+    (STREAM_DUP_OLD, STREAM_DUP_NEW),
+    (FLUSH_RESUME_OLD, FLUSH_RESUME_NEW),
     # write-stream methods go in front of the aux window keys helper
     (
         "    def _aux_window_keys(",

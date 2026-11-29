@@ -36,7 +36,14 @@ Covered here (VAL-SHORT-003 / VAL-SHORT-004):
     slot without a re-charge;
   * finished request: a component floor below the adopted chunked-prefill
     prefix is clamped up, so the write-through hit-check still runs for the
-    cached node and the tail free stops above the rows the tree owns.
+    cached node and the tail free stops above the rows the tree owns;
+  * terminal split: an already-chunked aligned prompt stops at the last
+    strictly interior page so the final 64 tokens run as their own suffix,
+    while non-terminal chunks, non-aligned prompts and one-forward prompts
+    keep the native chunk;
+  * endpoint depth: a recurrent checkpoint is published only at the key it
+    was captured at; a deeper or absent depth publishes KV only, publishes
+    no node value, and releases the request's own state through cleanup.
 """
 
 from __future__ import annotations
@@ -1917,6 +1924,337 @@ def test_admission_charge() -> None:
     check("no mamba pool means no charge", adder._mamba_gap_budget_for_req(req, include_host_hit=True) == 0)
 
 
+def test_recurrent_terminal_split() -> None:
+    print("terminal prefill split at the last strictly interior page:")
+    tree = ast.parse((ROOT / "srt/managers/schedule_policy.py").read_text())
+    cls = next(n for n in tree.body if getattr(n, "name", None) == "PrefillAdder")
+    cls.body = [
+        n for n in cls.body if getattr(n, "name", None) == "_recurrent_terminal_split"
+    ]
+    cls.bases = []
+    cls.decorator_list = []
+    module = ast.Module(
+        body=ast.parse("from __future__ import annotations").body + [cls],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(module)
+    env = {"__name__": "policy_split_under_test"}
+    exec(compile(module, "schedule_policy.py", "exec"), env)
+    adder = env[cls.name].__new__(env[cls.name])
+    adder.page_size = 64
+
+    class _Cache:
+        trial_recurrent_terminal_split = True
+
+    class _PlainCache:
+        pass
+
+    req = FakeReq()
+
+    def prompt(total: int) -> None:
+        req.full_untruncated_fill_ids = list(range(total))
+
+    adder.tree_cache = _PlainCache()
+    prompt(8_192)
+    check(
+        "the ordinary path keeps the native terminal chunk",
+        adder._recurrent_terminal_split(req, 7_936, 256) == 256,
+    )
+    adder.tree_cache = _Cache()
+    check(
+        "an aligned 8,192 prompt stops at 8,128",
+        adder._recurrent_terminal_split(req, 7_936, 256) == 192,
+    )
+    prompt(96_000)
+    check(
+        "an aligned 96,000 prompt stops at 95,936",
+        adder._recurrent_terminal_split(req, 95_232, 768) == 704,
+    )
+    check(
+        "the final page runs as its own suffix",
+        adder._recurrent_terminal_split(req, 95_936, 64) == 64,
+    )
+    check(
+        "a restored prefix already at the boundary is untouched",
+        adder._recurrent_terminal_split(req, 95_936, 0) == 0,
+    )
+    prompt(96_032)
+    check(
+        "a non-aligned prompt already ends below the boundary",
+        adder._recurrent_terminal_split(req, 96_000, 32) == 32,
+    )
+    prompt(96_000)
+    check(
+        "a non-terminal chunk is not capped",
+        adder._recurrent_terminal_split(req, 3_968, 1_984) == 1_984,
+    )
+    prompt(128)
+    check(
+        "a one-forward prompt has no prefix and is unchanged",
+        adder._recurrent_terminal_split(req, 0, 128) == 128,
+    )
+    prompt(8_192)
+    check(
+        "a restored prefix below the boundary reserves only the final page",
+        adder._recurrent_terminal_split(req, 4_096, 4_096) == 4_032,
+    )
+    adder.tree_cache = _PlainCache()
+    check(
+        "the plain cache has no trial split even at the boundary",
+        adder._recurrent_terminal_split(req, 7_936, 256) == 256,
+    )
+
+    source = (ROOT / "srt/managers/schedule_policy.py").read_text()
+    check(
+        "both the chunk-continuation and admission seams use the shared logic",
+        source.count("self._recurrent_terminal_split(") == 2
+        and "new_len = self._recurrent_terminal_split(" in source
+        and "split_len = self._recurrent_terminal_split(" in source,
+    )
+    check(
+        "the capped continuation is reported as truncated",
+        "truncated = new_len < cand_extend_input_len" in source,
+    )
+    cache_source = (ROOT / "srt/mem_cache/unified_radix_cache.py").read_text()
+    check(
+        "only the trial buffer-only fence enables the split",
+        cache_source.count("self.trial_recurrent_terminal_split = (") == 1
+        and "self.trial_recurrent_terminal_split = False" in cache_source,
+    )
+    check(
+        "the gate follows the MAMBA component, not a path or tag",
+        "ComponentType.MAMBA in self.tree_components" in cache_source,
+    )
+
+
+def _load_mamba_ownership():
+    env = {
+        "__name__": "mamba_ownership_under_test",
+        "Optional": Optional,
+        "torch": torch,
+        "get_and_increase_time_counter": lambda: 1,
+    }
+    mamba_tree = ast.parse(
+        (ROOT / "srt/mem_cache/unified_cache/components/mamba.py").read_text()
+    )
+    mamba_cls = next(
+        n for n in mamba_tree.body if getattr(n, "name", None) == "MambaComponent"
+    )
+    wanted = {
+        "verify_caching_value",
+        "commit_insert_component_data",
+        "cleanup_after_caching_req",
+    }
+    mamba_cls.body = [n for n in mamba_cls.body if getattr(n, "name", None) in wanted]
+    mamba_cls.bases = []
+    mamba_cls.decorator_list = []
+    module = ast.Module(
+        body=ast.parse("from __future__ import annotations").body + [mamba_cls],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(module)
+    exec(compile(module, "mamba.py", "exec"), env)
+    env["MambaComponent"].component_type = ComponentType.MAMBA
+    return env["MambaComponent"]
+
+
+def test_recurrent_endpoint_depth() -> None:
+    print("recurrent checkpoint is published only at its capture depth:")
+    Mamba = _load_mamba_ownership()
+
+    def component(frees, int8=None):
+        comp = Mamba.__new__(Mamba)
+        comp.int8_ckpt_pool = int8
+        comp._free_mamba_value = frees.append
+        return comp
+
+    # Unfinished inserts donate a fresh pool slot for the tree.
+    frees = []
+    matched = base.InsertParams(mamba_value=torch.tensor([7]), mamba_seqlen=8_128)
+    component(frees).verify_caching_value(matched, 8_128, is_finished=False)
+    check(
+        "an unfinished checkpoint at the insertion key is published",
+        matched.mamba_value is not None
+        and matched.mamba_seqlen == 8_128
+        and not frees,
+    )
+    donated = torch.tensor([8])
+    deeper = base.InsertParams(mamba_value=donated, mamba_seqlen=8_192)
+    component(frees).verify_caching_value(deeper, 8_128, is_finished=False)
+    check(
+        "a checkpoint captured one page deeper is rejected",
+        deeper.mamba_value is None and deeper.mamba_seqlen is None,
+    )
+    check(
+        "the rejected donation returns to the pool exactly once",
+        frees == [donated],
+        f"freed={frees}",
+    )
+    absent_value = torch.tensor([9])
+    absent = base.InsertParams(mamba_value=absent_value, mamba_seqlen=None)
+    component(frees).verify_caching_value(absent, 8_128, is_finished=False)
+    check(
+        "an absent checkpoint depth is rejected, not relabelled",
+        absent.mamba_value is None and frees == [donated, absent_value],
+    )
+
+    # Finished non-int8 inserts publish the request's own keep-slot index;
+    # rejection must leave that state to cleanup.
+    frees = []
+    finished_deeper = base.InsertParams(
+        mamba_value=torch.tensor([11]), mamba_seqlen=8_192
+    )
+    component(frees).verify_caching_value(finished_deeper, 8_128, is_finished=True)
+    check(
+        "a finished re-touch drops the mismatched value without freeing request state",
+        finished_deeper.mamba_value is None and not frees,
+        f"freed={frees}",
+    )
+    finished_match = base.InsertParams(mamba_value=torch.tensor([12]), mamba_seqlen=8_128)
+    component(frees).verify_caching_value(finished_match, 8_128, is_finished=True)
+    check(
+        "a finished checkpoint at the insertion key is still published",
+        finished_match.mamba_value is not None and not frees,
+    )
+    int8_frees = []
+    int8_value = torch.tensor([13])
+    int8_finished = base.InsertParams(mamba_value=int8_value, mamba_seqlen=8_192)
+    component(int8_frees, int8=object()).verify_caching_value(
+        int8_finished, 8_128, is_finished=True
+    )
+    check(
+        "the finished int8 committed copy is freed on rejection",
+        int8_finished.mamba_value is None and int8_frees == [int8_value],
+    )
+
+    class _NodeData:
+        value = None
+        lock_ref = 0
+        session_ref = 0
+        session_ids = None
+        host_value = None
+        host_lock_ref = 0
+
+    class _Node:
+        def __init__(self):
+            self.component_data = {ComponentType.MAMBA: _NodeData()}
+            self.last_access_time = 0.0
+
+    class _Lru:
+        def __init__(self):
+            self.touched = 0
+
+        def insert_mru(self, node):
+            pass
+
+        def reset_node_mru(self, node):
+            self.touched += 1
+
+    class _TreeCore:
+        def __init__(self):
+            self.lru_lists = {ComponentType.MAMBA: _Lru()}
+            self.component_evictable_size_ = {ComponentType.MAMBA: 0}
+
+        def set_component_device_value(self, node_id, ct, value):
+            raise AssertionError("a rejected value must not be attached")
+
+    comp = component([])
+    comp.mamba_max_states_per_path = -1
+    comp.tree_core = _TreeCore()
+    kv_only_node = _Node()
+    kv_only_result = base.InsertResult(prefix_len=8_128)
+    comp.commit_insert_component_data(
+        node=kv_only_node,
+        is_new_leaf=True,
+        params=base.InsertParams(),
+        result=kv_only_result,
+        cache_actions=[],
+    )
+    check(
+        "a rejected value publishes a KV-only leaf",
+        kv_only_node.component_data[ComponentType.MAMBA].value is None
+        and kv_only_result.mamba_exist,
+    )
+
+    existing = _NodeData()
+    existing.value = torch.tensor([42])
+    node2 = _Node()
+    node2.component_data[ComponentType.MAMBA] = existing
+    result2 = base.InsertResult(prefix_len=8_128)
+    comp.commit_insert_component_data(
+        node=node2,
+        is_new_leaf=False,
+        params=base.InsertParams(
+            mamba_value=torch.tensor([43]), mamba_seqlen=8_128
+        ),
+        result=result2,
+        cache_actions=[],
+    )
+    check(
+        "an existing node keeps its original owned state",
+        existing.value.tolist() == [42] and result2.mamba_exist,
+    )
+
+    # Cleanup after a rejected finished value must release every request
+    # slot, not keep a ping-pong slot the tree never took.
+    class _Pool:
+        def __init__(self):
+            self.calls = []
+
+        def get_mamba_ping_pong_keep_idx(self, req):
+            return 0
+
+        def free_mamba_cache(self, req, mamba_ping_pong_track_buffer_to_keep=None):
+            self.calls.append(mamba_ping_pong_track_buffer_to_keep)
+
+    pool = _Pool()
+    comp.cache = types.SimpleNamespace(
+        enable_mamba_extra_buffer=True, req_to_token_pool=pool
+    )
+    comp.cleanup_after_caching_req(
+        req=FakeReq(),
+        is_finished=True,
+        insert_result=base.InsertResult(prefix_len=8_128, mamba_exist=True),
+        insert_params=base.InsertParams(),
+    )
+    check(
+        "a rejected finished value frees the whole request state",
+        pool.calls == [None],
+        f"keep={pool.calls}",
+    )
+
+    # Both insert paths verify after the final key is settled and before the
+    # insert; the finished one runs after the adopted-prefix clamp.
+    source = (ROOT / "srt/mem_cache/unified_radix_cache.py").read_text()
+    finished_at = source.index("def cache_finished_req(")
+    unfinished_at = source.index("def cache_unfinished_req(")
+    clamp_at = source.index("effective_cache_len = _protect_finished_cache_len(")
+    insert_at = source.index("result = self.insert(insert_params)", finished_at)
+    check(
+        "the finished insert verifies after the clamp and before the insert",
+        finished_at
+        < clamp_at
+        < source.index("_verify_recurrent_endpoint(", finished_at)
+        < insert_at,
+    )
+    check(
+        "the unfinished insert verifies before its insert too",
+        unfinished_at
+        < source.index("_verify_recurrent_endpoint(", unfinished_at)
+        < source.index("result = self.insert(insert_params)", unfinished_at),
+    )
+    check(
+        "the helper is called at both sites and defined once",
+        source.count("_verify_recurrent_endpoint(") == 3,
+    )
+    mamba_source = (ROOT / "srt/mem_cache/unified_cache/components/mamba.py").read_text()
+    check(
+        "the component records its capture depth next to the value",
+        "insert_params.mamba_seqlen = cache_len" in mamba_source
+        and "if params.mamba_seqlen == key_len:" in mamba_source,
+    )
+
+
 def test_finished_protected_prefix() -> None:
     print("finished insert keeps the adopted prefix:")
     defs = load_defs(
@@ -1981,6 +2319,8 @@ def main() -> int:
         test_fsched_eligibility()
         test_fsched_hicache_guard()
         test_admission_charge()
+        test_recurrent_terminal_split()
+        test_recurrent_endpoint_depth()
         test_finished_protected_prefix()
     finally:
         for directory in _TEMP_DIRS:

@@ -144,8 +144,8 @@ part of the rollback.
 | [63](../patches/63-batch-heading-underline.md) | Underline the leading mixed, decode and prefill batch headings | Live. Existing field colors and structured events stay unchanged. `SGLANG_QWEN4_STATUS_COLOR=0` keeps headings plain. |
 | [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
 | [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
-| [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (124 checks). |
-| [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (pinned backing resolved and reserved before the first pin, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation`, `page_contiguous_segments`/`batch_get_segments`/`plan_buffer_backing` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a window that cannot start because every staging slot is busy defers instead of failing the group (queue head, source pin and beliefs kept, retried next tick); a multi-window restore fetches, loads and frees one page-aligned window at a time, kicks the cache controller's load queue after each window, and publishes/credits only at the final copy. Rounded backing for every pool is resolved from the device pools and reserved before the first host pool pins, so an over-budget stack is refused with nothing allocated; registration then verifies the actual pinned bytes. File pages are read/written through the hosts' contiguous page runs or one bounded pageable scratch page, so no pinned dummy pages remain outside the ledger. A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero. Readback: `sglang:hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (165 checks). |
+| [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp, terminal split at the last interior page, recurrent checkpoint published only at its capture depth) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (152 checks). |
+| [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (pinned backing resolved and reserved before the first pin, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation`, `page_contiguous_segments`/`batch_get_segments`/`plan_buffer_backing` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a window that cannot start because every staging slot is busy defers instead of failing the group (queue head, source pin and beliefs kept, retried next tick), a window deferred *at its predecessor's storage ack* is resumed by the same flush gate (it used to strand the group, truncating the node's stored span and pinning `is_idle` false), only one window per group is in flight, and a second intent for a node whose chain already runs is dropped rather than writing the span twice; a multi-window restore fetches, loads and frees one page-aligned window at a time, kicks the cache controller's load queue after each window, and publishes/credits only at the final copy. Rounded backing for every pool is resolved from the device pools and reserved before the first host pool pins, so an over-budget stack is refused with nothing allocated; registration then verifies the actual pinned bytes. File pages are read/written through the hosts' contiguous page runs or one bounded pageable scratch page, so no pinned dummy pages remain outside the ledger. A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero. Readback: `sglang:hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (177 checks). |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
@@ -304,29 +304,53 @@ Measured on 2026-11-29 (private trial, `--network none`, loopback `18038`, full
 | cold 96,000-token run | 142.1 s, 24 IDs, `output_sha256 70730fde…`, 12 NEXTN verifies, `backuped_tokens_total 96000` |
 | store | 1,500 KV (1,277,952,000 B) + 49 Mamba (2,891,944,720 B) + 1,500 indexer (79,872,000 B) = 4,249,768,720 B in 3,049 files |
 | private eviction | `/flush_cache` 0.85 s, all 3,049 files intact |
-| storage-only restore | 4.78 s, `storage: 95232, host: 0, device: 0`, the same 24 IDs, 12 verifies, 62 read windows |
+| storage-only restore (pre-split code) | 4.78 s, `storage: 95232`, host: 0, device: 0, the same 24 IDs, 12 verifies, 62 read windows |
 | staging | 96 write windows, 62 read windows, lease high-water 79,466,512 B, pinned peak 81,649,680 B (≤ 536,870,912 B), refusals 0 |
 | post-drain | `hicache_host_used_tokens` 0, staging leases 0 |
 
-The restored token count is the deepest *recurrent* checkpoint the pipeline can
-name, not the page-aligned span of the prompt. A restore has to land on a Mamba
+The measured block above is the pre-terminal-split run: it restored the
+deepest *recurrent* checkpoint the pipeline could then name, 95,232 tokens,
+not the page-aligned span of the prompt. A restore has to land on a Mamba
 state, and states are donated at prefill extend ends; `fsched` pins
 `--chunked-prefill-size 2048` and NEXTN reserves one 64-token page, so extends
-end on 1,984-token (31-page) boundaries and the deepest checkpoint at or below
-the 95,936-token span (`page_align(96,000 - 1)`) is 95,232 tokens (1,488
-pages). The cold run still writes all 1,500 KV page records; only the
-95,936-token *endpoint* is unreachable. Forcing it does not work: a truncated
+then ended on 1,984-token (31-page) boundaries and nothing was captured at the
+95,936-token span (`page_align(96,000 - 1)`). Patch 66's terminal split caps an
+already-chunked, page-aligned prompt at the last strictly interior page
+boundary, so the final 64 tokens run as their own suffix, the extend ends at
+95,936 and a checkpoint is donated at that key. The current code must be
+re-measured for M2 and the restore must report `storage: 95936`; the suffix
+also adds one more extend end (50 checkpoints instead of 49), so expect the
+recurrent share of the store to grow by about one 59 MB state.
+
+Keying a shallower insertion with a deeper state does not work: a truncated
 re-send of the same prefix whose page-aligned insert depth (95,872) is one page
-shallower than the state it donates stores an inconsistent checkpoint, and a
-restore that lands on it returns degenerate, non-matching IDs (measured). The
-live arm therefore asserts the reachable checkpoint and records both the span
-and the endpoint.
+shallower than the state it donates used to store an inconsistent checkpoint,
+and a restore that landed on it returned degenerate, non-matching IDs
+(measured). Patch 66 now records the capture depth with the value and refuses
+to publish it at any other key, so such a request inserts KV only and a restore
+stops at the last checkpoint whose depth matches its key.
 
 Store sizing for M3: the recurrent states dominate (one 59 MB checkpoint per
-1,984-token extend, 49 of them for a 96k namespace), so budget roughly 2.9 GB
-of Mamba plus 1.36 GB of KV plus indexer per 96k namespace, and expect the
-write side to stream one window at a time at the observed 96 windows per
-96,000-token prefix.
+extend end, about 50 of them for a 96k namespace with the terminal suffix), so
+budget roughly 3.0 GB of Mamba plus 1.36 GB of KV plus indexer per 96k
+namespace, and expect the write side to stream one window at a time at the
+observed 96 windows per 96,000-token prefix.
+
+The bounded first GPU check of the same code is the 8,192-token fixture
+(`--fixture 8k`, an exact page multiple, so the terminal split has real work).
+Measured 2026-11-29 on the same private serving shape with a fresh store:
+cold 8,192-token run in 14.7 s stores 128 KV pages (109,051,904 B), 6 recurrent
+states (354,115,680 B) and 128 indexer pages (6,815,744 B) — 469,983,328 B in
+262 records, `backuped_tokens_total 8192`; `/flush_cache` returns "Cache
+flushed" with every file intact; the follow-up reports `storage: 8128` with the
+cold arm's exact 24 IDs (`d4fc6d96…`); the device arm reports `device: 8128`
+with the same IDs. The pinned peak stays at 81,649,680 B and the read-window
+lease high-water is 64,983,056 B, with zero refusals and zero leases after each
+drain. That run is also what exposed two write-stream holes now fixed in patch
+67: a window that could not take staging at its predecessor's storage ack was
+never relaunched (the span stopped at 7,616 tokens and `/flush_cache` then
+timed out on a permanently non-idle pipeline), and a second intent for a node
+whose chain was already running waited out the chain and wrote the span again.
 
 ## Prerequisites
 
