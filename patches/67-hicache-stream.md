@@ -207,21 +207,23 @@ assembler, and the stats/Prometheus readback.
 Live qualification (2026-11-29, private `hicache-trial` container, full
 524,288-token device pool, `--hicache-size 0 --hicache-ratio 0.003`,
 `SGLANG_HICACHE_STAGING_BUDGET_BYTES=536870912`, fresh empty store): the
-96,000-token cold run wrote 3,049 files (1,500 KV, 49 recurrent, 1,500 indexer;
-4,249,768,720 B) through 96 write windows, `/flush_cache` left every file in
-place, and the storage-only follow-up restored through 62 read windows in
-4.8 s with the same 24 IDs and 12 NEXTN verifications. Pinned peak stayed at
-81,649,680 B and the lease high-water at 79,466,512 B, both under the cap;
-post-drain host usage, leases and refusals were zero. That run restored
-95,232 tokens, the deepest recurrent checkpoint the pre-split pipeline could
-name for that prompt: recurrent states are donated at prefill extend ends,
-fsched pins `chunked-prefill-size 2048` and NEXTN reserves a page, so extends
-ended on 1,984-token boundaries and the 95,936-token page-aligned span
+post-terminal-split cold 96,000-token run took 148.0 s and wrote 3,050 files
+(1,500 KV, 50 recurrent, 1,500 indexer; 4,308,788,000 B, 4,309,508,096 B on
+disk) through 96 write windows, `/flush_cache` left every file in place, and
+the storage-only follow-up restored through 63 read windows in 3.15 s with
+`storage: 95936`, the same 24 IDs and 12 NEXTN verifications (12/36). Pinned
+peak stayed at 81,649,680 B and the lease high-water at 68,390,928 B, both
+under the cap; post-drain host usage, leases and refusals were zero.
+An earlier run of the pre-split code stored 3,049 files (49 recurrent) and
+restored only 95,232 tokens, the deepest recurrent checkpoint it could name:
+recurrent states are donated at prefill extend ends, fsched pins
+`chunked-prefill-size 2048` and NEXTN reserves a page, so extends ended on
+1,984-token boundaries and the 95,936-token page-aligned span
 (`page_align(96,000 - 1)`) had no checkpoint. Patch 66's terminal split now
 ends an aligned chunked prompt's last extend at that span and its depth rule
 refuses to publish a checkpoint captured deeper than its insertion key, so
-re-measure this arm with M2 and expect `storage: 95936` (one more recurrent
-state in the store). Without the split, forcing the endpoint is worse than
+the current code stores one more recurrent state (50 total) and restores
+`storage: 95936`. Without the split, forcing the endpoint is worse than
 missing it: a truncated re-send stored a checkpoint whose recurrent state was
 one page deeper than its key, and the next restore returned degenerate,
 non-matching IDs (measured, then removed).

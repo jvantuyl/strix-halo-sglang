@@ -192,7 +192,9 @@ the buffer-only lifecycle.
 
 With the private server running, the real-mode parity entry point sends the
 fixed 1,985-token fixture and checks cold A, cold B, then A with the device
-cache resident:
+cache resident. The same script carries the other documented cases:
+`--fixture 8k` (bounded terminal-split check) and `--fixture 96k --disk`
+(streamed M2, below):
 
 ```sh
 HICACHE_TRIAL_CONTAINER=<trial-container> \
@@ -295,32 +297,45 @@ docker exec -i -e HICACHE_STORAGE_DIR=/storage -e HICACHE_SERVER_LOG=/work/serve
     --fixture 96k --disk --out /work/disk96.json --drain-timeout 900
 ```
 
-Measured on 2026-11-29 (private trial, `--network none`, loopback `18038`, full
-524,288-token device pool, fresh empty store):
+Wait for the `The server is fired up and ready to roll!` line and then check
+`/server_info` before sending requests. The log's earlier
+`post-warmup freeze_gc failed` connection refusal (loopback `/freeze_gc`
+before the server socket is up) is an observed transient on this launcher; the
+server still reaches readiness and no launcher change is needed. The
+readback must show `fsched`, NEXTN/EAGLE 3/1/4, context 262,144, effective
+524,288 device KV tokens and `buffer_only`/`file`.
+
+Measured on 2026-11-29 after the recurrent-endpoint fix (private trial,
+`--network none`, loopback `18038`, full 524,288-token device pool, fresh
+empty store):
 
 | measurement | value |
 | --- | --- |
 | startup budget | `HiCache staging budget: limit=536870912 pinned=81649680 (peak 81649680) scratch=0 (indexer=1331200, kv=21299200, mamba=59019280)` |
-| cold 96,000-token run | 142.1 s, 24 IDs, `output_sha256 70730fde…`, 12 NEXTN verifies, `backuped_tokens_total 96000` |
-| store | 1,500 KV (1,277,952,000 B) + 49 Mamba (2,891,944,720 B) + 1,500 indexer (79,872,000 B) = 4,249,768,720 B in 3,049 files |
-| private eviction | `/flush_cache` 0.85 s, all 3,049 files intact |
-| storage-only restore (pre-split code) | 4.78 s, `storage: 95232`, host: 0, device: 0, the same 24 IDs, 12 verifies, 62 read windows |
-| staging | 96 write windows, 62 read windows, lease high-water 79,466,512 B, pinned peak 81,649,680 B (≤ 536,870,912 B), refusals 0 |
-| post-drain | `hicache_host_used_tokens` 0, staging leases 0 |
+| cold 96,000-token run | 148.0 s, 24 IDs, `output_sha256 bd3dd74d…`, 12 NEXTN verifies (12/36 draft tokens accepted), `backuped_tokens_total 96000` |
+| store | 1,500 KV (1,277,952,000 B) + 50 recurrent (2,950,964,000 B) + 1,500 indexer (79,872,000 B) = 4,308,788,000 B apparent in 3,050 files; 4,309,508,096 B on disk |
+| private eviction | `/flush_cache` 0.62 s, all 3,050 files intact |
+| storage-only restore | 3.15 s, `storage: 95936`, host: 0, device: 0, the same 24 IDs, 12 verifies (12/36), 63 read windows |
+| staging | 96 write windows, 63 read windows, pinned high-water 81,649,680 B, lease high-water 68,390,928 B (both ≤ 536,870,912 B), refusals 0 |
+| post-drain | `hicache_host_used_tokens` 0, staging leases 0; fill committed `filled=95936 occupied=0 locked=0` |
+| host headroom | lowest `MemAvailable` 16.33 GiB; VRAM peak 91.60 GiB |
 
-The measured block above is the pre-terminal-split run: it restored the
-deepest *recurrent* checkpoint the pipeline could then name, 95,232 tokens,
-not the page-aligned span of the prompt. A restore has to land on a Mamba
-state, and states are donated at prefill extend ends; `fsched` pins
-`--chunked-prefill-size 2048` and NEXTN reserves one 64-token page, so extends
-then ended on 1,984-token (31-page) boundaries and nothing was captured at the
-95,936-token span (`page_align(96,000 - 1)`). Patch 66's terminal split caps an
-already-chunked, page-aligned prompt at the last strictly interior page
-boundary, so the final 64 tokens run as their own suffix, the extend ends at
-95,936 and a checkpoint is donated at that key. The current code must be
-re-measured for M2 and the restore must report `storage: 95936`; the suffix
-also adds one more extend end (50 checkpoints instead of 49), so expect the
-recurrent share of the store to grow by about one 59 MB state.
+The restore lands on the page-aligned span, 95,936 tokens: patch 66's
+terminal split caps this aligned prompt at the last strictly interior page
+boundary, so the final 64 tokens run as their own suffix and the extend ends
+at 95,936, where a recurrent checkpoint is donated at its own capture depth.
+The pre-fix code restored only 95,232 tokens, the deepest 1,984-grid
+checkpoint, and that pre-split result is superseded by this one. The cold 24
+IDs here differ from the pre-split cold run because the terminal suffix
+changes the final prefill forward; the same-run cold arm is the M2 oracle and
+the disk restore matches it ID for ID (SHA-256 `bd3dd74d…` in both arms).
+
+Each 1,984-token (31-page) node wrote as two page-aligned windows (22 + 9
+pages; the 1,600-token host KV pool leaves 1,440 tokens, 22 pages, of live
+write staging); those 48 nodes account for the 96 streamed write windows and
+the short tail nodes wrote whole. The restore read its 1,499 pages in 63
+windows of 24 pages (1,536 tokens), the last window carrying 704 tokens plus
+the recurrent/indexer auxiliary tail.
 
 Keying a shallower insertion with a deeper state does not work: a truncated
 re-send of the same prefix whose page-aligned insert depth (95,872) is one page
@@ -330,11 +345,14 @@ and a restore that landed on it returned degenerate, non-matching IDs
 to publish it at any other key, so such a request inserts KV only and a restore
 stops at the last checkpoint whose depth matches its key.
 
-Store sizing for M3: the recurrent states dominate (one 59 MB checkpoint per
-extend end, about 50 of them for a 96k namespace with the terminal suffix), so
-budget roughly 3.0 GB of Mamba plus 1.36 GB of KV plus indexer per 96k
-namespace, and expect the write side to stream one window at a time at the
-observed 96 windows per 96,000-token prefix.
+Store sizing for M3: the measured 96k namespace is 50 recurrent states of
+59,019,280 B each (one per extend end: 48 on the 1,984-token grid plus 95,936
+and 96,000), 2.95 GB, plus 1.28 GB of KV pages and 80 MB of QSA indexer —
+4.31 GB in 3,050 files. Treat those as measured per-96k points: a 262k
+namespace has about 2.73x the KV/indexer pages and, at the same extend
+cadence, roughly 2.7x the recurrent states, so budget about 12 GB of store and
+write it one window at a time. The write side streamed one window at a time
+(96 windows for this prefix); the restore used 63.
 
 The bounded first GPU check of the same code is the 8,192-token fixture
 (`--fixture 8k`, an exact page multiple, so the terminal split has real work).
