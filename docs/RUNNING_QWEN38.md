@@ -747,12 +747,24 @@ Reproduce it on a private trial server with the audited settings (the
 existing trial launch: `fsched`, chunk 2048, mixed chunks, interval 0, real
 NEXTN 3/1/4, context 262,144, `max_running_requests=12`,
 `max-mamba-cache-size 60 --mamba-ssm-dtype bfloat16`, buffer-only file
-HiCache, loopback 18038, no published port):
+HiCache, loopback 18038, no published port).
+
+The private launcher copies the harness and its tool modules into that
+container rather than running them from the host: the harness is at
+`/work/bench/live_mamba_slot_pressure.py`, beside readable copies of
+`tools/mtp_profile.py` and `tools/bench_qwen38.py` (the harness also adds a
+sibling `/work/tools` directory to `sys.path`, so it works either flattened
+into `/work/bench` or with the tool modules under `/work/tools`). It must be
+invoked inside the local candidate container with that container's Python,
+and both output paths must be writable there; the launcher's `/work/logs`
+directory is already writable and is where it collects the results:
 
 ```sh
-# inside the private trial container, or with the container's URL
-python3 tests/live_mamba_slot_pressure.py \
-    --out width12.jsonl --evidence width12.json
+# inside the private candidate container (workdir /work), against its loopback 18038
+/opt/venv/bin/python -B /work/bench/live_mamba_slot_pressure.py \
+    --out /work/logs/width12.jsonl \
+    --evidence /work/logs/width12.json \
+    --salt-key 201c7e6c31be3253 --drain-timeout 300
 ```
 
 The harness reads `/server_info` and refuses effective settings that differ

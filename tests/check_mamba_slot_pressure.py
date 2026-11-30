@@ -428,21 +428,24 @@ def test_replacement_publishes_and_releases_exactly_once() -> None:
         int(env.req.kv.mamba_pool_idx),
     )
 
-    env.tree.own(tree_node, int(params.mamba_value[0]))
+    donated_node = 901
+    env.tree.own(donated_node, int(params.mamba_value[0]))
     frees_before_cleanup = list(env.alloc.frees)
     env.comp.cleanup_after_caching_req(
         env.req, is_finished=False, insert_result=InsertResult(prefix_len=TRACK_DEPTH, mamba_exist=False),
         insert_params=params,
     )
     check(
-        "the adopted checkpoint is not freed by cleanup",
+        "the adopted checkpoint stays owned by the new node through cleanup",
         env.alloc.frees == frees_before_cleanup
-        and 13 in env.tree.values.values(),
+        and env.tree.values[donated_node] == 13,
         f"frees={env.alloc.frees} tree={env.tree.values}",
     )
     check(
         "the existing valid checkpoint is untouched",
-        env.tree.values[900] == 13 and 40 not in env.alloc.free_ids,
+        env.tree.values[tree_node] == 40
+        and env.tree.values[donated_node] == 13
+        and 40 not in env.alloc.free_ids,
         env.tree.values,
     )
 
@@ -510,18 +513,26 @@ def test_replacement_publishes_and_releases_exactly_once() -> None:
         and env.req.kv.mamba_last_track_seqlen is None,
     )
 
-    # Safe reuse: evicting the tree node returns the checkpoint; every slot is
-    # allocatable again and the published one was never double-freed.
-    evicted = env.tree.evict(tree_node, env.comp)
+    # Safe reuse: evicting the new node returns the donated checkpoint exactly
+    # once, while the unrelated original node keeps its slot and the finished
+    # checkpoint (59) was never double-freed.
+    evicted = env.tree.evict(donated_node, env.comp)
     check(
-        "tree eviction puts its checkpoint back once",
-        sorted(env.alloc.free_ids) == [0, 12, evicted] and 59 not in env.alloc.free_ids,
-        env.alloc.free_ids,
+        "tree eviction returns the donated checkpoint exactly once",
+        evicted == 13
+        and sorted(env.alloc.free_ids) == [0, 12, 13]
+        and 59 not in env.alloc.free_ids,
+        f"evicted={evicted} free={env.alloc.free_ids}",
+    )
+    check(
+        "the original node still owns its allocated slot",
+        env.tree.values == {tree_node: 40} and 40 not in env.alloc.free_ids,
+        env.tree.values,
     )
     taken = env.alloc.alloc(3)
     check(
         "all released slots can be reused",
-        sorted(taken.tolist()) == sorted([0, 12, evicted]),
+        sorted(taken.tolist()) == [0, 12, 13],
         taken.tolist(),
     )
 
