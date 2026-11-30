@@ -6,7 +6,8 @@ import socket
 import time
 import unittest
 import uuid
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
+from http import HTTPStatus
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -47,10 +48,107 @@ OPEN = comment("open").encode()
 
 
 def decoded(frame):
-    assert isinstance(frame, (str, bytes)) and frame.startswith(": "), frame
     if isinstance(frame, bytes):
         frame = frame.decode()
+    assert isinstance(frame, str) and frame.startswith(": "), frame
     return json.loads(frame[2:])
+
+
+class SSEReader:
+    """Timestamp complete SSE frames off a real HTTP response body."""
+
+    def __init__(self, response):
+        self.t0 = time.monotonic()
+        self.frames = []
+        self._pending = None
+        self._queue = asyncio.Queue()
+        self._task = asyncio.create_task(self._read(response))
+
+    async def _read(self, response):
+        buf = b""
+        try:
+            async for chunk in response.aiter_raw():
+                buf += chunk
+                while b"\n\n" in buf:
+                    frame, buf = buf.split(b"\n\n", 1)
+                    self.frames.append(frame + b"\n\n")
+                    await self._queue.put((frame + b"\n\n", time.monotonic() - self.t0))
+            if buf:
+                self.frames.append(buf)
+                await self._queue.put((buf, time.monotonic() - self.t0))
+        finally:
+            await self._queue.put(None)
+
+    async def next(self, timeout=4):
+        if self._pending is not None:
+            item, self._pending = self._pending, None
+            return item
+        item = await asyncio.wait_for(self._queue.get(), timeout)
+        if item is None:
+            raise EOFError("stream ended")
+        return item
+
+    async def silent(self, seconds):
+        """True if no complete frame arrived within the window."""
+        if self._pending is not None:
+            return False
+        try:
+            item = await asyncio.wait_for(self._queue.get(), seconds)
+        except asyncio.TimeoutError:
+            return True
+        self._pending = item
+        return False
+
+    async def close(self):
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+
+def wire_mode():
+    """The installed source's comment shape: legacy text or compact JSON."""
+    return "json" if ": {" in str(io.PREFILL_STREAM_OPEN) else "legacy"
+
+
+def prefilling_frame(remaining):
+    if wire_mode() == "json":
+        return comment("prefilling", tokens_remaining=remaining).encode()
+    return f": prefilling, {remaining} tokens remaining\n\n".encode()
+
+
+def batch_str(rid, text, output_ids, finish_reason):
+    """A scheduler-style terminal decode batch for the real result handler."""
+    none = [None]
+    return io.BatchStrOutput(
+        rids=[rid],
+        finished_reasons=[finish_reason],
+        output_strs=[text],
+        output_ids=[list(output_ids)],
+        prompt_tokens=[19],
+        completion_tokens=[len(output_ids)],
+        reasoning_tokens=[0],
+        cached_tokens=[0],
+        input_token_logprobs_val=none,
+        input_token_logprobs_idx=none,
+        output_token_logprobs_val=none,
+        output_token_logprobs_idx=none,
+        input_top_logprobs_val=none,
+        input_top_logprobs_idx=none,
+        output_top_logprobs_val=none,
+        output_top_logprobs_idx=none,
+        input_token_ids_logprobs_val=none,
+        input_token_ids_logprobs_idx=none,
+        output_token_ids_logprobs_val=none,
+        output_token_ids_logprobs_idx=none,
+        output_token_entropy_val=none,
+        output_token_sampling_mask=None,
+        output_token_sampling_logprobs=None,
+        output_hidden_states=None,
+        routed_experts=None,
+        indexer_topk=None,
+        placeholder_tokens_idx=none,
+        placeholder_tokens_val=none,
+        retraction_counts=[0],
+    )
 
 
 class Heartbeat(unittest.IsolatedAsyncioTestCase):
@@ -68,6 +166,9 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         m.request_metrics_exporter_manager.exporter_enabled.return_value = False
         m.incremental_streaming_output = True
         m.preferred_sampling_params = {}
+        m.enable_lora = False
+        m.dump_requests_folder = None
+        m.crash_dump_folder = None
         m.model_config = NS(
             vocab_size=128,
             is_multimodal=False,
@@ -94,6 +195,10 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
                 return
             stats = Mock(response_sent_to_client_time=0)
             stats.get_response_sent_to_client_realtime.return_value = 100.0
+            stats.get_e2e_latency.return_value = 0.0
+            stats.get_first_token_latency.return_value = 0.0
+            stats.first_token_time = 1.0
+            stats.trace_ctx = NS(tracing_enable=False)
             m.rid_to_state[obj.rid] = tm.ReqState([], False, asyncio.Event(), obj, stats)
 
         m._init_req_state, m._send_one_request = init, dispatch
@@ -102,9 +207,10 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         self.start_patch(patch.dict(os.environ, SGLANG_PREFILL_HEARTBEAT="1"))
         serving = NS(incremental_streaming_output=True, stream_response_default_include_usage=True,
                      return_input_ids=False, return_output_ids=False, enable_cache_report=False,
-                     allow_auto_truncate=False)
+                     allow_auto_truncate=False, batch_notify_size=1)
         for mod in (serving_chat, serving_completions, serving_responses):
             self.start_patch(patch.object(mod, "get_serving", return_value=serving))
+        self.start_patch(patch.object(tm, "get_serving", return_value=serving))
         self.start_patch(patch.object(serving_chat, "get_model", return_value=NS(context_length=262144, revision=None)))
         self.chat = object.__new__(serving_chat.OpenAIServingChat)
         self.comp = object.__new__(serving_completions.OpenAIServingCompletion)
@@ -142,6 +248,11 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
             self.ctx.term()
 
         self.addCleanup(close)
+        self.json_wire = wire_mode() == "json"
+
+    def require_json_wire(self):
+        if not self.json_wire:
+            self.skipTest("candidate JSON heartbeat protocol only")
 
     def start_patch(self, p):
         result = p.start()
@@ -227,7 +338,149 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
                 received.append(msg.remaining)
         return received
 
+    def use_frontend_ipc(self):
+        """Route the real request encoder to a private Pickle-over-ZMQ socket."""
+        ctx = zmq.Context()
+        pull = ctx.socket(zmq.PULL)
+        pull.bind(f"inproc://frontend-{uuid.uuid4().hex}")
+        push = ctx.socket(zmq.PUSH)
+        push.connect(pull.getsockopt_string(zmq.LAST_ENDPOINT))
+
+        def close():
+            for sock in (push, pull):
+                sock.close(linger=0)
+            ctx.term()
+
+        self.addCleanup(close)
+        self.frontend_pull = pull
+        self.frontend_push = push
+        self.manager.send_to_scheduler = push
+        self.manager.tokenizer_ipc_name = None
+        self.manager.enable_metrics = False
+        self.manager.init_communicators = Mock()
+
+        async def send(obj):
+            self.sent[obj.rid] = obj
+            # The scheduler-side fixture only decodes the real payload; the
+            # production timing object is a test Mock and is not picklable.
+            obj.time_stats = None
+            io.sock_send(push, obj)
+            self.manager._mark_state_dispatched(obj.rid)
+            self.dispatched.set()
+
+        self.manager._send_one_request = send
+        return pull
+
+    def recv_frontend(self, timeout=2000):
+        self.assertTrue(self.frontend_pull.poll(timeout), "no frontend IPC dispatch")
+        return io.sock_recv(self.frontend_pull)
+
+    async def scheduler_result(self, rid, text="hello", output_ids=(11,),
+                               finish_reason=None):
+        """Deliver one real terminal decode batch over the scheduler IPC socket."""
+        io.sock_send(self.push, batch_str(
+            rid, text, output_ids, finish_reason or {"type": "stop"}))
+        msg = io.sock_recv(self.pull)
+        self.assertIsInstance(msg, io.BatchStrOutput)
+        await self.manager._handle_batch_output(msg)
+
+    def scheduler_abort(self, rid, finished_reason=None):
+        """Deliver the scheduler's abort echo over the real Pickle IPC path."""
+        kwargs = {"rid": rid}
+        if finished_reason is not None:
+            kwargs["finished_reason"] = finished_reason
+        io.sock_send(self.push, io.AbortReq(**kwargs))
+        msg = io.sock_recv(self.pull)
+        # The scheduler sends abort echoes straight to the tokenizer manager;
+        # only scheduler frame outputs traverse the detokenizer.
+        if isinstance(msg, io.AbortReq):
+            self.manager._result_dispatcher(msg)
+        else:
+            forwarded = self.detok._request_dispatcher(msg)
+            self.manager._result_dispatcher(forwarded)
+        return msg
+
+    async def assert_no_frames(self, reader, seconds):
+        try:
+            frame = await reader.next(seconds)
+        except (EOFError, asyncio.TimeoutError):
+            return
+        self.fail(f"unexpected trailing frame: {frame!r}")
+
+    def routed_setup(self):
+        """Apply the shared seams and route the request onto real Pickle IPC."""
+        self.start_patch(patch.object(
+            self.chat, "_apply_jinja_template",
+            return_value=MessageProcessingResult(
+                prompt="hi", prompt_ids=list(range(19)), image_data=None,
+                audio_data=None, video_data=None, modalities=[], stop=[])))
+        self.manager.config_value = lambda name: None
+        self.start_patch(patch.object(
+            tm, "get_spec", return_value=NS(speculative_algorithm=None)))
+        self.use_frontend_ipc()
+
+    @asynccontextmanager
+    async def loopback_chat(self):
+        """A real uvicorn route calling the installed chat handler."""
+        app = FastAPI()
+
+        @app.post("/v1/chat/completions")
+        async def chat(raw: Request):
+            body = await raw.json()
+            return await self.chat.handle_request(
+                ChatCompletionRequest.model_validate(body), raw)
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            self.http_port = port
+            server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+            task = asyncio.create_task(server.serve(sockets=[sock]))
+            try:
+                async with asyncio.timeout(5):
+                    while not server.started:
+                        await asyncio.sleep(.01)
+                async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
+                    self.http_client = client
+
+                    async def post(with_usage=True):
+                        body = {"model": "fixture",
+                                "messages": [{"role": "user", "content": "hi"}],
+                                "stream": True, "max_tokens": 4}
+                        if with_usage:
+                            body["stream_options"] = {"include_usage": True}
+                        return client.stream(
+                            "POST", f"http://127.0.0.1:{port}/v1/chat/completions", json=body)
+
+                    yield post
+            finally:
+                server.should_exit = True
+                try:
+                    await asyncio.wait_for(task, 5)
+                except asyncio.TimeoutError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    @asynccontextmanager
+    async def routed_stream(self):
+        """Apply the shared seams and yield (post, response, reader, rid, at)."""
+        self.routed_setup()
+        async with self.loopback_chat() as post:
+            async with await post() as response:
+                self.assertEqual(response.status_code, 200)
+                reader = SSEReader(response)
+                try:
+                    frame, at = await reader.next()
+                    self.assertEqual(frame, str(io.PREFILL_STREAM_OPEN).encode())
+                    tokenized = self.recv_frontend()
+                    self.assertIsInstance(tokenized, io.TokenizedGenerateReqInput)
+                    self.assertIn(tokenized.rid, self.manager.rid_to_state)
+                    yield post, response, reader, tokenized.rid, at
+                finally:
+                    await reader.close()
+
     async def test_wire(self):
+        self.require_json_wire()
         # Real uvicorn/Starlette transport and installed chat handler. No
         # scheduler result is released until the client has read the first bytes.
         app = FastAPI()
@@ -271,6 +524,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
 
     async def test_chat_json_route(self):
         """Raw chat JSON through validation, the real adapter and the route."""
+        self.require_json_wire()
         app = FastAPI()
 
         self.start_patch(patch.object(
@@ -318,6 +572,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
                 await task
 
     async def test_queue_control_transport(self):
+        self.require_json_wire()
         # Real scheduler queue entry plus the routed Pickle ZMQ hops.
         sched = self.scheduler()
         a, b = self.state("a"), self.state("b")
@@ -354,6 +609,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(a.prefill_queue_done)
 
     async def test_idle_and_phase_wire(self):
+        self.require_json_wire()
         self.start_patch(patch.object(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS", 0.2))
         self.start_patch(patch.object(tm, "_REQUEST_STATE_WAIT_TIMEOUT", 0.05))
         sched = self.scheduler()
@@ -396,6 +652,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
             await anext(gen)
 
     async def test_fanout_idle_omits_ambiguous_counts(self):
+        self.require_json_wire()
         self.start_patch(patch.object(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS", 0.2))
         self.start_patch(patch.object(tm, "_REQUEST_STATE_WAIT_TIMEOUT", 0.05))
         obj = self.obj(None)
@@ -441,6 +698,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(f["index"] for f in rest), [0, 1])
 
     async def test_cancel_leaves_no_task(self):
+        self.require_json_wire()
         self.start_patch(patch.object(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS", 0.05))
         self.start_patch(patch.object(tm, "_REQUEST_STATE_WAIT_TIMEOUT", 0.05))
         obj = self.obj(None)
@@ -475,6 +733,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(body.endswith("data: [DONE]\n\n"))
 
     async def test_scope_and_isolation(self):
+        self.require_json_wire()
         obj = self.obj("a")
         a = self.manager.generate_request(obj, prefill_heartbeat=True)
         b = self.manager.generate_request(self.obj("b"), prefill_heartbeat=True)
@@ -511,6 +770,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("bad", self.manager.rid_to_state)
 
     async def test_parallel_choices_open_once(self):
+        self.require_json_wire()
         # n>1 first pre-fills a hidden non-streaming warmup request; its
         # progress must reach the outer stream without ending the warmup wait.
         obj = self.obj(None)
@@ -533,6 +793,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(x["index"] for x in choices), [0, 1])
 
     async def test_other_generation_adapters(self):
+        self.require_json_wire()
         obj = self.obj("adapter")
         anth = object.__new__(AnthropicServing)
         anth.openai_serving_chat = self.chat
@@ -553,6 +814,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any("error" in str(x).lower() for x in rest), rest)
 
     async def test_responses_with_tools(self):
+        self.require_json_wire()
         handler = object.__new__(serving_responses.OpenAIServingResponses)
         handler.tokenizer_manager = self.manager
         handler.tool_call_parser = handler.reasoning_parser = None
@@ -571,6 +833,220 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await anext(gen), comment("prefilling", tokens_remaining=0))
         frames = [frame async for frame in gen]
         self.assertTrue(frames[-1].startswith("event: response.completed\n"), frames)
+
+    async def test_routed_wire_probe(self):
+        """One raw chat POST compared across the legacy and JSON source shapes."""
+        json_wire = wire_mode() == "json"
+        idle_floor = hasattr(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS")
+        if idle_floor:
+            self.start_patch(patch.object(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS", 0.25))
+        self.start_patch(patch.object(tm, "_REQUEST_STATE_WAIT_TIMEOUT", 0.05))
+        report = {"mode": wire_mode(), "idle_floor": idle_floor}
+
+        async with self.routed_stream() as (post, response, reader, rid, at):
+            report["open_s"] = round(at, 3)
+            if json_wire:
+                sched = self.scheduler()
+                sched._add_request_to_queue(self.queued_req(rid))
+                status = self.recv()
+                self.assertEqual(
+                    (status.rid, status.queued, status.earlier_queue_entries),
+                    (rid, True, 0))
+                first, t1 = await reader.next(2)
+                second, t2 = await reader.next(2)
+                expected = {"type": "heartbeat", "state": "queued",
+                            "earlier_queue_entries": 0}
+                self.assertEqual(decoded(first), expected)
+                self.assertEqual(decoded(second), expected)
+                self.assertGreaterEqual(t1 - at, 0.15)
+                self.assertGreaterEqual(t2 - t1, 0.15)
+                self.assertLess(t2 - t1, 1.5, "idle comments burst instead of ticking")
+                report["idle_s"] = [round(t1, 3), round(t2, 3)]
+            else:
+                self.assertTrue(
+                    await reader.silent(0.9),
+                    "legacy source emitted an unsolicited idle frame")
+                report["silent_s"] = 0.9
+
+            # Real scheduler prefill progress over the production Pickle IPC.
+            self.assertEqual(self.block(rid, 12), [7])
+            frame, at = await reader.next(2)
+            self.assertEqual(frame, prefilling_frame(7))
+            report["progress_s"] = round(at, 3)
+            if json_wire:
+                reset, at2 = await reader.next(2)
+                self.assertEqual(reset, prefilling_frame(7))
+                self.assertGreaterEqual(at2 - at, 0.15)
+                report["idle_after_progress_s"] = round(at2 - at, 3)
+            else:
+                self.assertTrue(await reader.silent(0.6))
+
+            self.assertEqual(self.block(rid, 16), [3])
+            frame, at = await reader.next(2)
+            self.assertEqual(frame, prefilling_frame(3))
+
+            # A real terminal decode batch over the scheduler IPC socket.
+            await self.scheduler_result(rid, "hello", [11], {"type": "stop"})
+            terminal = []
+            while True:
+                try:
+                    terminal.append(await reader.next(2))
+                except EOFError:
+                    break
+            body = b"".join(frame for frame, _ in terminal)
+            data = [json.loads(x[6:]) for x in body.split(b"\n\n")
+                    if x.startswith(b"data: {")]
+            self.assertEqual(
+                "".join(c["delta"].get("content") or "" for d in data
+                        for c in d["choices"]), "hello")
+            self.assertEqual(data[-1]["usage"]["completion_tokens"], 1)
+            self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+            self.assertFalse(any(x.startswith(b": ") for x, _ in terminal))
+            report["terminal_frames"] = len(terminal)
+            await self.assert_no_frames(reader, 0.6)
+
+        print("ROUTED_PROBE " + json.dumps(report, sort_keys=True))
+
+    async def test_post_open_scheduler_error_and_abort(self):
+        """Post-open system error and graceful abort keep terminal SSE semantics."""
+        if hasattr(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS"):
+            self.start_patch(patch.object(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS", 0.2))
+        self.start_patch(patch.object(tm, "_REQUEST_STATE_WAIT_TIMEOUT", 0.05))
+
+        async with self.routed_stream() as (post, response, reader, rid, at):
+            self.scheduler_abort(rid, {
+                "type": "abort",
+                "status_code": HTTPStatus.INTERNAL_SERVER_ERROR,
+                "message": "synthetic post-open failure",
+            })
+            error_frames = []
+            while True:
+                try:
+                    error_frames.append(await reader.next(2))
+                except EOFError:
+                    break
+            body = b"".join(frame for frame, _ in error_frames)
+            self.assertIn(b'"error"', body)
+            self.assertIn(b"synthetic post-open failure", body)
+            self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+            self.assertFalse(any(x.startswith(b": ") for x, _ in error_frames[1:]),
+                             "idle heartbeat leaked past a terminal error")
+            self.assertNotIn(rid, self.manager.rid_to_state)
+            await self.assert_no_frames(reader, 0.6)
+
+        async with self.routed_stream() as (post, response, reader, rid, at):
+            self.assertEqual(self.block(rid, 12), [7])
+            frame, at = await reader.next(2)
+            self.assertEqual(frame, prefilling_frame(7))
+            self.scheduler_abort(rid, {"type": "abort", "message": "cancelled"})
+            abort_frames = []
+            while True:
+                try:
+                    abort_frames.append(await reader.next(2))
+                except EOFError:
+                    break
+            body = b"".join(frame for frame, _ in abort_frames)
+            data = [json.loads(x[6:]) for x in body.split(b"\n\n")
+                    if x.startswith(b"data: {")]
+            self.assertTrue(any(
+                d["choices"] and d["choices"][0].get("finish_reason") == "abort"
+                for d in data), data)
+            self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+            self.assertNotIn(b'"error"', body)
+            self.assertFalse(any(x.startswith(b": ") for x, _ in abort_frames[1:]),
+                             "idle heartbeat leaked past a terminal abort")
+            self.assertNotIn(rid, self.manager.rid_to_state)
+            await self.assert_no_frames(reader, 0.6)
+
+        me = asyncio.current_task()
+        self.assertEqual([
+            t for t in asyncio.all_tasks()
+            if t is not me and not t.done()
+            and ("_stream_one_response" in repr(t.get_coro())
+                 or "_stream_with_idle" in repr(t.get_coro()))], [])
+
+    async def test_client_disconnect_sends_one_abort(self):
+        """Closing the raw HTTP stream aborts the RID exactly once and cleans up."""
+        if hasattr(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS"):
+            self.start_patch(patch.object(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS", 0.2))
+        self.start_patch(patch.object(tm, "_REQUEST_STATE_WAIT_TIMEOUT", 0.05))
+        self.manager.abort_request = tm.TokenizerManager.abort_request.__get__(
+            self.manager)
+        self.routed_setup()
+
+        async with self.loopback_chat() as post:
+            # A real HTTP/1.1 socket, so closing the transport is a genuine
+            # client disconnect rather than a pooled-connection release.
+            stream, writer = await asyncio.open_connection(
+                "127.0.0.1", self.http_port)
+            body = json.dumps({
+                "model": "fixture",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+                "max_tokens": 4,
+            }).encode()
+            writer.write(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Connection: close\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n"
+                + body)
+            await writer.drain()
+            buf = b""
+            rid = None
+            try:
+                while b"\r\n\r\n" not in buf:
+                    chunk = await asyncio.wait_for(stream.read(4096), 3)
+                    self.assertTrue(chunk, "server closed before headers")
+                    buf += chunk
+                head, buf = buf.split(b"\r\n\r\n", 1)
+                self.assertIn(b" 200 ", head.split(b"\r\n")[0])
+                # Chunked transfer encoding frames the body; the open comment
+                # itself is complete once its payload is present.
+                open_marker = b'"state":"open"' if self.json_wire else b"stream open"
+                while open_marker not in buf:
+                    chunk = await asyncio.wait_for(stream.read(4096), 3)
+                    self.assertTrue(chunk, "server closed before the open frame")
+                    buf += chunk
+                tokenized = self.recv_frontend()
+                rid = tokenized.rid
+                self.assertIn(rid, self.manager.rid_to_state)
+            finally:
+                writer.transport.abort()
+                try:
+                    await writer.wait_closed()
+                except ConnectionError:
+                    pass
+
+            aborts = []
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if self.frontend_pull.poll(0):
+                    msg = io.sock_recv(self.frontend_pull)
+                    if isinstance(msg, io.AbortReq):
+                        aborts.append(msg)
+                        break
+                await asyncio.sleep(0.01)
+            self.assertEqual(len(aborts), 1, "disconnect did not send exactly one abort")
+            self.assertEqual(aborts[0].rid, rid)
+            state = self.manager.rid_to_state[rid]
+            self.assertTrue(state.abort_sent)
+
+            # The scheduler's abort acknowledgment cleans the request up.
+            ack = self.scheduler_abort(rid)
+            self.assertIsInstance(ack, io.AbortReq)
+            self.assertNotIn(rid, self.manager.rid_to_state)
+
+            await asyncio.sleep(0.4)
+            self.assertFalse(self.frontend_pull.poll(10), "a second abort was sent")
+
+        me = asyncio.current_task()
+        self.assertEqual([
+            t for t in asyncio.all_tasks()
+            if t is not me and not t.done()
+            and ("_stream_one_response" in repr(t.get_coro())
+                 or "_stream_with_idle" in repr(t.get_coro()))], [])
 
 
 if __name__ == "__main__":

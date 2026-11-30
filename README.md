@@ -191,8 +191,10 @@ Streaming generation can also carry opt-in JSON heartbeat comments with
 after frontend dispatch, scheduler-confirmed `queued`/`waiting`/`prefilling`
 state, actual remaining prefill tokens, and a 15-second per-response idle
 floor. Standard `data:` frames and usage are unchanged, and `0` disables all
-comments. See [patch 65](patches/65-prefill-heartbeat.md) and
-[the runbook section](docs/RUNNING_QWEN38.md#streaming-heartbeats-patch-65).
+comments. The JSON form is staged in the inactive combined candidate
+`sha256:62b2a13b…` (source `158087e`); the live production image still emits
+the earlier text comments. See [patch 65](patches/65-prefill-heartbeat.md)
+and [the runbook section](docs/RUNNING_QWEN38.md#streaming-heartbeats-patch-65).
 
 Four small patches let SGLang run on gfx1151:
 

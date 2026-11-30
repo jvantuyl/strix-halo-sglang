@@ -84,24 +84,33 @@ The image defaults to off. The Qwen deployment launcher enables it by
 default; set `SGLANG_PREFILL_HEARTBEAT=0` in the unit environment to disable
 all opening, queue, progress and idle comments.
 
-`tests/check_prefill_heartbeat.py` is the CPU regression (12 cases): raw chat
-JSON through validation and the real adapter, a real uvicorn/Starlette
-streaming route, the production Pickle-over-ZMQ IPC path with the detokenizer
-and tokenizer dispatchers, the real scheduler queue entry and admission
-helpers, per-chunk gate exclusions, fanout with cancellation and cleanup,
-flag-off and non-streaming paths, and the idle floor with a shortened
-interval. The shipped 7-case suite passed
-against the prior immutable image
-`sha256:0d98e210c078c73405369800c035c79862f6a93778e84ffbcbbb22b66d042626`
-before this extension. A controlled no-result fixture on that image opened
-the stream and then produced no frame for 0.600 s; the extended source, with
-its idle constant shortened to 0.2 s for the probe, emitted a `waiting`
-comment at 0.200 s. This demonstrates the missing floor and its fix, not the
-reported cold 60k+ live incident: there is no request-correlated trace for
-that incident and the single cold real-model raw-curl probe remains deferred
-to a separately approved window. An intermediary that buffers SSE can still
-delay every comment, and the deferred probe is the only check of the real
-model, transport and client path.
+`tests/check_prefill_heartbeat.py` is the CPU regression (15 cases): one raw
+`stream: true` chat JSON POST through validation, the real adapter and a
+uvicorn/Starlette streaming route; the RID decoded from the real request
+Pickle-over-ZMQ socket; scheduler queue/progress/abort/terminal messages over
+the production detokenizer and tokenizer paths; per-chunk gate exclusions;
+fanout with cancellation and cleanup; flag-off and non-streaming paths;
+repeated idle/reset timing; post-open system error and graceful abort; and a
+real HTTP client disconnect that must send exactly one RID-scoped abort and
+clean up after the scheduler acknowledgment.
+
+The same probe is runnable against the prior immutable image. It opens the
+legacy stream with `: stream open\n\n`, then sends no frame during a 0.9 s
+scripted silence before real progress. Against the extended source it opens
+with JSON `open`, emits idle comments at 0.25 s and 0.50 s, resets the
+deadline on real progress, and ends with data/usage/`[DONE]`. The prior
+image `sha256:0d98e210c078c73405369800c035c79862f6a93778e84ffbcbbb22b66d042626`
+still passes its shipped 7-case suite. This demonstrates the missing idle
+floor and its fix, not the reported cold 60k+ live incident: there is no
+request-correlated trace for that incident and the single cold real-model
+raw-curl probe remains deferred to a separately approved window. An
+intermediary that buffers SSE can still delay every comment, and the deferred
+probe is the only check of the real model, transport and client path.
+
+The JSON comment form is staged in the inactive combined candidate
+`sha256:62b2a13b2ff83d1f74c74a5d77791d5e2b006f0028ee1e7051bfd09afe634f14`
+(source `158087e`). It is not active on the host; production still runs the
+earlier patch-65 image with text comments.
 
 Run the CPU regression in the patched serving image:
 
