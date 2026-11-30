@@ -177,7 +177,7 @@ def prefilling_frame(remaining):
     return f": prefilling, {remaining} tokens remaining\n\n".encode()
 
 
-def batch_str(rid, text, output_ids, finish_reason):
+def batch_str(rid, text, output_ids, finish_reason, hidden_states=None):
     """A scheduler-style terminal decode batch for the real result handler."""
     none = [None]
     return io.BatchStrOutput(
@@ -204,7 +204,7 @@ def batch_str(rid, text, output_ids, finish_reason):
         output_token_entropy_val=none,
         output_token_sampling_mask=None,
         output_token_sampling_logprobs=None,
-        output_hidden_states=None,
+        output_hidden_states=hidden_states,
         routed_experts=None,
         indexer_topk=None,
         placeholder_tokens_idx=none,
@@ -445,10 +445,11 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         return io.sock_recv(self.frontend_pull)
 
     async def scheduler_result(self, rid, text="hello", output_ids=(11,),
-                               finish_reason=None):
+                               finish_reason=None, hidden_states=None):
         """Deliver one real terminal decode batch over the scheduler IPC socket."""
         io.sock_send(self.push, batch_str(
-            rid, text, output_ids, finish_reason or {"type": "stop"}))
+            rid, text, output_ids, finish_reason or {"type": "stop"},
+            hidden_states=hidden_states))
         msg = io.sock_recv(self.pull)
         self.assertIsInstance(msg, io.BatchStrOutput)
         await self.manager._handle_batch_output(msg)
@@ -1698,6 +1699,120 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stream.pending_chunks, 0)
         self.assertEqual(stream.pending_bytes, 0)
 
+    async def test_over_budget_terminal_metadata_stays_bounded(self):
+        """Large terminal metadata/prompt IDs overflow bytes, not chunks."""
+        self.require_bounded()
+        self.routed_setup()
+        self.start_patch(patch.object(
+            http_server, "_global_state", NS(tokenizer_manager=self.manager)))
+
+        # Victim: native /generate, first content write held unfinished.
+        victim_asgi = ControlledASGI(marker=b"alpha", block=True)
+        victim_scope = self.response_scope("/generate")
+        victim_raw = Request(victim_scope, victim_asgi.receive)
+        victim_resp = await http_server.generate_request(
+            self.obj("meta-over"), victim_raw)
+        victim_task = asyncio.create_task(
+            victim_resp(victim_scope, victim_asgi.receive, victim_asgi.send))
+        self.addAsyncCleanup(self._close_asgi, victim_asgi, victim_task)
+        victim = await self.recv_frontend_async(victim_task)
+        victim_rid = victim.rid
+        stream = victim_scope[OUTWARD_STREAM_SCOPE_KEY]
+        self.assertIsNotNone(stream)
+
+        # Peer: an unrelated healthy native /generate response.
+        peer_asgi = ControlledASGI(block=False)
+        peer_scope = self.response_scope("/generate")
+        peer_raw = Request(peer_scope, peer_asgi.receive)
+        peer_resp = await http_server.generate_request(
+            self.obj("meta-peer"), peer_raw)
+        peer_task = asyncio.create_task(
+            peer_resp(peer_scope, peer_asgi.receive, peer_asgi.send))
+        self.addAsyncCleanup(self._close_asgi, peer_asgi, peer_task)
+        peer = await self.recv_frontend_async(peer_task)
+        peer_rid = peer.rid
+
+        await self.scheduler_delta(victim_rid, "alpha", [11])
+        await asyncio.wait_for(victim_asgi.blocked.wait(), 3)
+        in_flight_bytes = stream.pending_bytes
+        self.assertEqual(stream.pending_chunks, 1)
+        # Chunk capacity is untouched: this overflow is driven only by the
+        # terminal's metadata/prompt IDs against the byte bound.
+        self.assertLess(stream.pending_chunks, stream.max_pending_chunks)
+        stream.max_pending_bytes = in_flight_bytes + 512
+
+        # Prompt IDs and payload-bearing metadata alone push the terminal far
+        # past the byte budget while the alpha write is still pending.
+        self.manager.rid_to_state[victim_rid].prompt_token_ids = list(
+            range(4096))
+        huge_hidden = [list(range(4096))]
+        await self.scheduler_result(
+            victim_rid, "omega", [12], {"type": "stop"},
+            hidden_states=[huge_hidden])
+
+        self.assertEqual(stream.failure, "output_backlog")
+        self.assertEqual(stream.pending_chunks, 1)
+        self.assertLess(stream.pending_chunks, stream.max_pending_chunks)
+        self.assertFalse(
+            self.frontend_pull.poll(200),
+            "the retired terminal RID has no live child to abort",
+        )
+
+        # The shared receiver keeps serving the healthy peer's output in
+        # order while the failed writer is still blocked in its ASGI send.
+        await self.scheduler_delta(peer_rid, "alpha", [21])
+        await self.scheduler_delta(peer_rid, "beta", [22])
+        await self.scheduler_result(peer_rid, "omega", [23], {"type": "stop"})
+        await asyncio.wait_for(peer_task, 8)
+        self.assertFalse(victim_asgi.release.is_set())
+        peer_body = peer_asgi.body
+        peer_frames = self.sse_json(peer_body)
+        self.assertEqual(
+            "".join(f.get("text") or "" for f in peer_frames),
+            "alpha" + "beta" + "omega",
+        )
+        self.assertTrue(peer_body.endswith(b"data: [DONE]\n\n"))
+        self.assertNotIn(b'"error"', peer_body)
+        self.assertIsNone(peer_scope[OUTWARD_STREAM_SCOPE_KEY].failure)
+
+        victim_asgi.release.set()
+        await asyncio.wait_for(victim_task, 8)
+        body = victim_asgi.body
+        frames = self.sse_json(body)
+        finish = [
+            f for f in frames
+            if (f.get("meta_info") or {}).get("finish_reason")
+        ]
+        self.assertEqual(len(finish), 1)
+        terminal = finish[0]
+        self.assertEqual(terminal["text"], "")
+        self.assertEqual(terminal["output_ids"], [])
+        self.assertNotIn("prompt_token_ids", terminal)
+        self.assertEqual(
+            terminal["meta_info"]["finish_reason"]["type"], "abort")
+        self.assertEqual(
+            terminal["meta_info"]["finish_reason"]["status_code"], 500)
+        self.assertEqual(
+            terminal["meta_info"]["finish_reason"]["message"],
+            stream.failure_message,
+        )
+        # Only bounded, allowlisted scalar metadata (plus the server-set send
+        # timestamp added by the finalization path) survives the replacement.
+        self.assertEqual(
+            set(terminal["meta_info"]) - {"finish_reason"},
+            {"id", "prompt_tokens", "completion_tokens", "reasoning_tokens",
+             "cached_tokens", "response_sent_to_client_ts"},
+        )
+        self.assertEqual(terminal["meta_info"]["prompt_tokens"], 19)
+        self.assertEqual(terminal["meta_info"]["completion_tokens"], 1)
+        self.assertNotIn(b"hidden_states", body)
+        self.assertNotIn(b"omega", body)
+        self.assertLess(len(body), 4096)
+        self.assertEqual(body.count(b"data: [DONE]"), 1)
+        self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+        self.assertEqual(stream.pending_chunks, 0)
+        self.assertEqual(stream.pending_bytes, 0)
+
     async def test_hidden_warmup_respects_first_content_deadline(self):
         """The n>1 hidden warmup cannot outlive the outward content deadline."""
         self.require_bounded()
@@ -1844,12 +1959,22 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         body = asgi.body
         frames = self.sse_json(body)
         self.assertEqual(self.completion_text(frames), "alphaomega")
+        # Exactly one finish-bearing choice, and it is the requested stop.
+        finishes = [
+            choice["finish_reason"]
+            for frame in frames
+            for choice in frame.get("choices") or []
+            if choice.get("finish_reason") is not None
+        ]
+        self.assertEqual(finishes, ["stop"])
+        # Requested usage appears once, before the sole final [DONE].
         usage = [f["usage"] for f in frames if f.get("usage")]
-        self.assertTrue(usage)
-        self.assertEqual(usage[-1]["prompt_tokens"], 19)
-        self.assertGreater(usage[-1]["completion_tokens"], 0)
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(usage[0]["prompt_tokens"], 19)
+        self.assertEqual(usage[0]["completion_tokens"], 1)
         self.assertEqual(body.count(b"data: [DONE]"), 1)
         self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+        self.assertLess(body.rindex(b'"usage"'), body.index(b"data: [DONE]"))
         self.assertNotIn(b'"error"', body)
         self.assertIn(b": {", body)  # heartbeat comments stay comments
 
@@ -1863,9 +1988,17 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         request = AnthropicMessagesRequest(
             model="fixture", max_tokens=4, stream=True,
             messages=[{"role": "user", "content": "hi"}])
+        # The real handler converts the request with stream usage enabled
+        # before calling the stream generator; without it no chunk carries
+        # the input usage the message_start must report.
+        processed = ChatCompletionRequest(
+            model="fixture", messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            stream_options={"include_usage": True,
+                            "continuous_usage_stats": True})
         response = BoundedStreamingResponse(
             anthropic._generate_anthropic_stream(
-                self.obj("anth-wire"), self.req, request, None),
+                self.obj("anth-wire"), processed, request, None),
             media_type="text/event-stream",
         )
         asgi, _ = await self.drive_response(response, "/v1/messages")
@@ -1882,9 +2015,19 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
             and event.get("delta", {}).get("type") == "text_delta"
         )
         self.assertEqual(text, "alphaomega")
+        # Input usage is reported on the sole message_start.
+        starts = [e for n, e in events if n == "message_start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["message"]["usage"]["input_tokens"], 19)
+        self.assertEqual(starts[0]["message"]["usage"]["output_tokens"], 0)
+        # Exactly one terminal delta, carrying the stop reason and output
+        # usage, immediately before the sole message_stop.
         delta = [e for n, e in events if n == "message_delta"]
-        self.assertTrue(delta)
-        self.assertGreater(delta[-1]["usage"]["output_tokens"], 0)
+        self.assertEqual(len(delta), 1)
+        self.assertEqual(delta[0]["delta"]["stop_reason"], "end_turn")
+        self.assertEqual(delta[0]["usage"]["output_tokens"], 1)
+        self.assertEqual(names[-2:], ["message_delta", "message_stop"])
+        self.assertEqual(names.count("message_stop"), 1)
         self.assertNotIn(b"[DONE]", body)
         self.assertNotIn(b'"error"', body)
 
@@ -1903,8 +2046,22 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         frames = self.sse_json(body)
         self.assertEqual("".join(f.get("text") or "" for f in frames),
                          "alphaomega")
+        # Exactly one finish-bearing JSON frame, with the requested reason
+        # and token counts, followed only by the sole final [DONE].
+        terminals = [
+            f for f in frames
+            if (f.get("meta_info") or {}).get("finish_reason")
+        ]
+        self.assertEqual(len(terminals), 1)
+        terminal = terminals[0]
+        self.assertEqual(
+            terminal["meta_info"]["finish_reason"]["type"], "stop")
+        self.assertEqual(terminal["meta_info"]["prompt_tokens"], 19)
+        self.assertEqual(terminal["meta_info"]["completion_tokens"], 1)
         self.assertEqual(body.count(b"data: [DONE]"), 1)
         self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+        # The terminal is the last JSON frame, i.e. it precedes only [DONE].
+        self.assertIs(frames[-1], terminal)
         self.assertNotIn(b'"error"', body)
 
     async def test_responses_route_wire_contract(self):

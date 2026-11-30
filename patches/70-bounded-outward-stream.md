@@ -37,9 +37,15 @@ output budget and clocks:
   over-budget terminal is the exception: the finished child has already been
   retired, so no abort echo can deliver its failure and it is not sent as a
   success. Instead the payload is dropped and replaced by the explicit error
-  terminal (`{"type": "abort", "status_code": 500}` in `meta_info`), which
-  every adapter formats as one terminal error frame. The already queued
-  output is still delivered so the client can see the aborted request.
+  terminal: empty `text`/`output_ids`, the `{"type": "abort", "status_code":
+  500}` `finish_reason`, and a `meta_info` rebuilt only from an allowlisted
+  scalar set (`id`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`,
+  `cached_tokens`, `image_tokens`, `audio_tokens`, `video_tokens`; the id is
+  capped at 64 characters). Payload-bearing metadata, top-level
+  `prompt_token_ids` and every other key are dropped, so even native
+  `/generate` (which serializes the dict directly) sends a small explicit
+  error. Every adapter formats it as one terminal error frame. The already
+  queued output is still delivered so the client can see the aborted request.
 * `BoundedStreamingResponse` subclasses Starlette's `StreamingResponse` and
   wraps only non-empty `http.response.body` sends in `asyncio.wait_for`.
   A write that does not complete within the write deadline marks the stream
@@ -121,8 +127,12 @@ over exactly the live children.
   over-budget terminal that is replaced by the explicit error terminal with
   no abort echo for the retired RID;
 * raw ASGI wire contracts for the completion, Anthropic, native `/generate`
-  and `/v1/responses` adapters (status, ordered content, requested usage and
-  the exactly-one route terminal);
+  and `/v1/responses` adapters, counting every finish-bearing frame: one
+  `stop` and one requested-usage frame before the sole final `[DONE]` for
+  completions; one `message_start` with input usage, one terminal
+  `message_delta` with stop reason/output usage and a sole `message_stop` for
+  Anthropic; one finish-bearing JSON frame with finish reason and token
+  counts before the sole final `[DONE]` for native `/generate`;
 * heartbeat count and elapsed caps with the content clock kept separate.
 
 No selection, capacity, cache, scheduler, model or nonstreaming behavior
@@ -148,3 +158,35 @@ Round-1 scrutiny confirmed two lifetime gaps at the pin:
   returns before expanding the fanout; the wrapper is explicitly closed
   rather than left suspended for the event-loop teardown (which segfaulted
   the in-image fixture).
+
+## Round-3 repair: bounded terminal metadata and exact route terminals
+
+Round-2 scrutiny kept two blockers.
+
+* Retaining metadata: the round-1 replacement kept all of the original
+  `meta_info` and top-level `prompt_token_ids` after releasing the terminal's
+  only charge. Large logprobs, hidden states, sampling data, routed-expert
+  data or prompt IDs therefore left the response uncharged, including through
+  native `/generate`'s direct serialization. `_outward_terminal_error` now
+  copies only the fixed scalar allowlist above and the abort finish reason,
+  with an empty `text`/`output_ids` and no `prompt_token_ids`.
+* Missing route assertions: the raw ASGI tests exercised real
+  `BoundedStreamingResponse` paths but did not count finish-bearing frames or
+  check route-specific usage/terminal fields. They now do (completions,
+  Anthropic and native `/generate`, as listed under Tests).
+
+New in-image case `test_over_budget_terminal_metadata_stays_bounded` drives a
+native `/generate` victim whose `alpha` write is held pending, sets only the
+byte budget (`in_flight + 512`, default chunk capacity), and overflows with a
+terminal carrying `prompt_token_ids=range(4096)` and
+`hidden_states=[range(4096)]`. It asserts the byte overflow (not chunks), a
+healthy peer's ordered `alpha beta omega` completion during the stall, and a
+victim error body under 4 KiB with one abort/500 terminal, the scalar
+allowlist, no `prompt_token_ids`/`hidden_states`/`omega`, and one final
+`[DONE]`. The previous candidate
+(`sha256:b71cc1ab…f8bbc66`) fails this case because it retains
+`prompt_token_ids` and the 4096-element hidden state; the repaired candidate
+`strix-halo-sglang:hicache-trial-terminal-repair`
+(`sha256:24298a22…b3a52968f`) passes the focused cases and the full 31-case
+fixture. The pinned CPU gate passes both profiles (production 149/149, trial
+152/152, focused 33/33, disk 155/155, stream 236/236, eviction 39/39).

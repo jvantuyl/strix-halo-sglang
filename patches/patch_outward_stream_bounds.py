@@ -153,6 +153,25 @@ def _outward_output_bytes(out: Dict[Any, Any]) -> int:
         return 1024
 
 
+# An over-budget terminal is rebuilt from these scalar fields only.  The
+# usage counts keep the adapters' requested usage intact; the id keeps their
+# chunk/error framing.  Payload-bearing fields (hidden states, routed experts,
+# logprobs, sampling data, cached-token details), prompt token IDs and every
+# unrecognised meta_info key are dropped, so the explicit error frame stays
+# bounded no matter what the original terminal carried.
+_OUTWARD_TERMINAL_META_KEYS = (
+    "id",
+    "prompt_tokens",
+    "completion_tokens",
+    "reasoning_tokens",
+    "cached_tokens",
+    "image_tokens",
+    "audio_tokens",
+    "video_tokens",
+)
+_OUTWARD_TERMINAL_ID_LIMIT = 64
+
+
 def _outward_terminal_error(out: Dict[Any, Any], message: str) -> Dict[Any, Any]:
     """Replace an over-budget terminal output with the explicit error terminal.
 
@@ -162,16 +181,21 @@ def _outward_terminal_error(out: Dict[Any, Any], message: str) -> Dict[Any, Any]
     streaming abort finish reason as a system error, keeping exactly one
     terminal error frame (and the model payload out of the response).
     """
-    meta_info = dict(out.get("meta_info") or {})
+    source = out.get("meta_info") or {}
+    meta_info: Dict[Any, Any] = {}
+    for key in _OUTWARD_TERMINAL_META_KEYS:
+        value = source.get(key)
+        if key == "id":
+            if isinstance(value, str):
+                meta_info[key] = value[:_OUTWARD_TERMINAL_ID_LIMIT]
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            meta_info[key] = value
     meta_info["finish_reason"] = {
         "type": "abort",
         "status_code": HTTPStatus.INTERNAL_SERVER_ERROR,
         "message": message,
     }
-    terminal = {"text": "", "output_ids": [], "meta_info": meta_info}
-    if "prompt_token_ids" in out:
-        terminal["prompt_token_ids"] = out["prompt_token_ids"]
-    return terminal
+    return {"text": "", "output_ids": [], "meta_info": meta_info}
 
 
 '''
