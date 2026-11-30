@@ -111,7 +111,33 @@ on `running_batch`.
 * `tests/check_request_census_export.py` (in image, CPU, no GPU): drives the
   real `SchedulerMetricsCollector`/`/metrics` route with the held states,
   writes and reads a real `LoadSnapshot` through the SHM writer and queries
-  the real `/v1/loads` route, checks the tokenizer gauges, and captures the
-  real reporter log line.
+  the real `/v1/loads` route, and checks the tokenizer gauges.
+* `tests/check_mixed_batch_logging.py` (in image, CPU, no GPU): the mixed and
+  prefill log lines report `#running-req:` from the census with the five new
+  fields, while the forward-row/position and token fields are unchanged.
+
+## Live evidence (fixed Qwen candidate, private loopback container)
+
+Audited production flags (fsched, mixed chunk, interval 0, NEXTN 3/1/4,
+FP8 KV, 524,288 tokens, cap 12, 60 BF16 Mamba slots, HiCache off). Only two
+observability settings differ from production: the load snapshot publishes
+every iteration (production default: every 15 decode iterations) and the
+outward write deadline is 20 s so a reset stream ends.
+
+* prefill-only hold: `/v1/loads` and `/metrics` both reported running 1,
+  prefill 1, generation 0, live 1; the log line was
+  `Prefill batch ... #running-req: 1, #prefill-req: 1, #generation-req: 0`.
+* mixed hold: both surfaces reported running 5, prefill 1, generation 4,
+  live 5; the log line was `Mixed batch, prefill rows/positions: 1/1856,
+  decode rows/positions: 4/4 ... #running-req: 5, #prefill-req: 1,
+  #generation-req: 4`.
+* transport abort: `sglang:num_transport_blocked_reqs` reached 1 and returned
+  to 0, the scheduler census reported the RID as blocked (1) while it still
+  owned it, and a healthy peer streamed 60 KB to a normal terminal frame.
+* drained zero: every census field and gauge returned to 0, and both
+  `outward` counts were 0.
+* fixed model: an ordinary nonstreaming answer returned text and
+  `completion_tokens=29` (`reasoning_tokens=26`); decode lines still report
+  token counts, throughput and acceptance.
 * `tests/check_prefill_heartbeat.py`: the patch-69/70 cases continue to run;
   the census does not change their framing.

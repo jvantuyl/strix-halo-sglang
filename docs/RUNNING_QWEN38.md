@@ -259,7 +259,12 @@ scheduler ownership:
 `GET /v1/loads` returns them in a top-level `outward` object; with
 `format=prometheus` it emits `sglang_outward_transport_blocked_reqs` and
 `sglang_outward_http_drain_reqs`. A pending final HTTP send therefore shows
-in `outward.http_drain_reqs` and not in any `loads[*]` count. The CPU evidence
+in `outward.http_drain_reqs` and not in any `loads[*]` count. The load
+snapshot is still published on its own interval (prefill and idle publish
+immediately, decode every `load_snapshot_publish_interval`, default 15), so a
+very short running-request blocked transition can fall between samples; the
+tokenizer's transport-blocked gauge changes at the abort and again at the
+scheduler's cleanup, whichever the snapshot shows. The CPU evidence
 is `tests/check_request_census.py` (host, both profiles) and
 `tests/check_request_census_export.py` (in image; real collector, SHM
 snapshot, `/v1/loads` and `/metrics`).
