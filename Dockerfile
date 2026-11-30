@@ -644,3 +644,15 @@ RUN python3 /tmp/patch_stream_rid_lifecycle.py && rm /tmp/patch_stream_rid_lifec
 # Applies to both profiles; passing healthy responses are unchanged.
 COPY patches/patch_outward_stream_bounds.py /tmp/patch_outward_stream_bounds.py
 RUN python3 /tmp/patch_outward_stream_bounds.py && rm /tmp/patch_outward_stream_bounds.py
+
+# --- patch 71: one scheduler-owned request census ---
+# The pin's num_running_reqs is a forward-row count: a lone chunked prefill or
+# a grammar wait reports zero and the split between prefill and generation is
+# not exported at all.  Build one snapshot of unique live scheduler RIDs
+# (running prefill/generation, queued including grammar/cache waits, blocked
+# until abort cleanup, finishing until scheduler release) and feed /v1/loads,
+# the Prometheus gauges and the batch log lines from it.  The tokenizer reports
+# transport-blocked and HTTP-only drain separately.  Applies to both profiles;
+# selection, capacity, cache and serving behaviour are unchanged.
+COPY patches/patch_request_census.py /tmp/patch_request_census.py
+RUN python3 /tmp/patch_request_census.py && rm /tmp/patch_request_census.py

@@ -18,6 +18,7 @@ if not torch.cuda.is_available():
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components import metrics_reporter as mr
+from sglang.srt.managers.scheduler_components.request_census import RequestCensus
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
@@ -57,7 +58,11 @@ class ReportingTest(unittest.TestCase):
         r.scheduler = NS(pool_stats_observer=NS(get_pool_stats=lambda: pool),
                          running_batch=make_batch([16, 32], 0), waiting_queue=[],
                          forward_ct=99, disaggregation_mode=None, kv_events_publisher=Mock(),
-                         spec_algorithm=NS(is_none=lambda: True))
+                         spec_algorithm=NS(is_none=lambda: True),
+                         enable_priority_scheduling=False)
+        # Patch 71: the log/event/export counts come from one census snapshot.
+        r.census = RequestCensus(generation_rids=("d0",))
+        r.scheduler.request_census = NS(snapshot=lambda: r.census)
         r.is_stats_logging_rank = True
         r.current_scheduler_metrics_enabled = r.enable_mfu_metrics = False
         r._graph_backend_label = "backend"
@@ -66,6 +71,11 @@ class ReportingTest(unittest.TestCase):
 
     def report(self, batch, n_pre=1, new=1856, replay=0):
         r = self.reporter
+        decode_rows = len(getattr(batch, "decoding_reqs", None) or [])
+        r.census = RequestCensus(
+            prefill_rids=tuple(f"p{i}" for i in range(n_pre)),
+            generation_rids=tuple(f"d{i}" for i in range(decode_rows)),
+        )
         stats = mr.PrefillStats(log_input_tokens=new, log_hit_tokens=64,
                                 log_replay_tokens=replay, new_token_ratio=0.5,
                                 num_running_reqs=NS(total=7), num_new_seqs=n_pre)
@@ -80,7 +90,7 @@ class ReportingTest(unittest.TestCase):
         self.assertEqual(event.args, ("prefill_batch",))
         self.assertEqual(event.kwargs["new_token"], new)
         self.assertEqual(event.kwargs["input_tps"], (new + replay) / 2)
-        self.assertEqual(event.kwargs["running_req"], 7)
+        self.assertEqual(event.kwargs["running_req"], n_pre + decode_rows)
         return logs.records[0].getMessage(), event.kwargs
 
     def test_mixed(self):
@@ -90,6 +100,9 @@ class ReportingTest(unittest.TestCase):
         expected = dict(batch_mode="mixed", prefill_rows=1, decode_rows=3,
                         prefill_positions=1856, decode_positions=3, total_positions=1859)
         self.assertEqual({k: fields[k] for k in expected}, expected)
+        self.assertIn("#running-req: 4", line)
+        self.assertIn("#prefill-req: 1, #generation-req: 3, "
+                      "#queued-req: 0, #blocked-req: 0, #finishing-req: 0, ", line)
         self.assertEqual(journal_stats.PREFILL_RE.search(line).groups(), ("1856", "928.00"))
 
     def test_overlap_and_one_position_prefill(self):
@@ -110,8 +123,10 @@ class ReportingTest(unittest.TestCase):
         for b, it in [(batch, 42), (None, 99)]:
             line, fields = self.report(b, new=12)
             self.assertEqual(line, heading(f"Prefill batch [{it}]") + ", #new-seq: 1, #new-token: 12, "
-                             f"#cached-token: 64, token usage: 0.25, {mr._CLR_RUN}#running-req: 7"
-                             f"{mr._CLR_END}, {mr._CLR_QUEUE}#queue-req: 0{mr._CLR_END}, "
+                             f"#cached-token: 64, token usage: 0.25, {mr._CLR_RUN}#running-req: 1"
+                             f"{mr._CLR_END}, #prefill-req: 1, #generation-req: 0, "
+                             f"#queued-req: 0, #blocked-req: 0, #finishing-req: 0, "
+                             f"{mr._CLR_QUEUE}#queue-req: 0{mr._CLR_END}, "
                              f"{mr._CLR_PEND}#pending-token: 0{mr._CLR_END}, backend: False, "
                              f"{mr._CLR_PRE}input throughput (token/s): 6.00{mr._CLR_END}")
             self.assertNotIn("batch_mode", fields)

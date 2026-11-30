@@ -149,6 +149,7 @@ part of the rollback.
 | [68](../patches/68-mamba-slot-pressure.md) | Unfinished Mamba checkpoint inserts skip optional publication when no replacement tracking slot can be reclaimed (non-asserting `_try_alloc_mamba_slot`; `return 0`; the request keeps its state and tracking slots, nothing is donated or freed, and no prefix is published without its recurrent state) | Both profiles. The only behaviour change is where the pin aborted the scheduler with `Can not alloc mamba cache` (retry-8 width 12: twelve concurrent 32,000-token requests at cap 12 and 60 BF16 Mamba slots, after the warm seed). The request cap, pool size, scheduler and model settings are unchanged; the int8 checkpoint pool keeps its own allocator and assertion. `tests/check_mamba_slot_pressure.py` drives the real publication, donation and release methods at the audited 60-slot occupancy (32 checks in the trial replay, 28 in production; the trial-only depth check needs patch 66). |
 | [69](../patches/69-stream-rid-lifecycle.md) | Exact-RID outward stream seam: `AbortReq.exact_rids` with `matches(rid)` (exact set, no prefix match); `OutwardStream` registers a child only at real dispatch and retires it through the ordinary `rid_to_state` removal; `abort_outward_stream`/`_abort_rids_exact` send one idempotent exact abort for the still-live dispatched children; failure cleanup uses the exact path | Both profiles. The administrative `abort_request(rid)`/`abort_all` prefix contract is unchanged, as is every selection, capacity, cache and serving setting. A repeated failure or a racing finish no longer re-aborts or prefix-sweeps unrelated live RIDs, and a blocked child stays counted until the scheduler's cleanup/ack. `tests/check_stream_rid_lifecycle.py` drives the real `Scheduler.abort_request` and tokenizer lifecycle; the in-image `check_prefill_heartbeat.py` case covers the Pickle-over-ZMQ dispatch and abort echo. |
 | [70](../patches/70-bounded-outward-stream.md) | Bounded outward streaming: per-response pending chunk/byte budget charged at the producer handoff and released only after the ASGI body write completes; `BoundedStreamingResponse` write deadline; independent finite first-model-content and heartbeat count/elapsed clocks; every failure goes through patch 69's exact-RID abort and becomes the client's terminal error frame | Both profiles. A connected client that stops reading is aborted instead of decoding forever and growing `out_list` without limit; a write that never completes closes its own connection at the deadline. Healthy streaming, validation, usage, error and nonstreaming behavior are unchanged; defaults (2048 chunks / 32 MiB / 120 s write / 1800 s content / 512 heartbeats / 1800 s) leave room for slow links and long contexts and are overridable only through the documented `SGLANG_OUTWARD_STREAM_*` timers for fixtures. `tests/check_prefill_heartbeat.py` covers a held ASGI write, a healthy peer, byte and deadline expiry, setup-only first content and both heartbeat caps; `tests/check_stream_rid_lifecycle.py` covers the budget arithmetic on host Python. |
+| [71](../patches/71-request-census.md) | One scheduler-owned request census: unique live RIDs partitioned into running (prefill + generation, mixed batches split by `decoding_reqs`), queued (waiting, grammar and cache waits), blocked (abort pending the ordinary cleanup) and finishing (terminal recorded, not yet released); `num_running_reqs` is the direct running count; `/v1/loads`, Prometheus and the batch log lines use the same fields. Tokenizer transport-blocked and HTTP-only drain are separate | Both profiles. Selection, capacity, cache, scheduler flags and serving settings are unchanged. A lone chunked prefill reports running 1 (prefill 1, generation 0) instead of the pin's forward-row 0; a mixed 1-prefill + 4-decode batch reports 5/1/4; a forwarded request ID is counted once; an aborted request stays blocked through its final forward and leaves only when cleanup removes it; a non-abort finished row is finishing until the batch filter. New `sglang:num_{prefill,generation,queued,blocked,finishing,live}_reqs` gauges and `#prefill-req/#generation-req/#queued-req/#blocked-req/#finishing-req` log fields; `sglang:num_transport_blocked_reqs` and `sglang:num_http_drain_reqs` plus `/v1/loads` `outward` are tokenizer-owned. `tests/check_request_census.py` runs in both replays; `tests/check_request_census_export.py` drives the real collector, SHM snapshot, `/v1/loads` and `/metrics` routes in the image. |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
@@ -225,6 +226,43 @@ client that is still reading receives the abort as a terminal error frame
 followed by `[DONE]`. The defaults are production values; the
 `SGLANG_OUTWARD_STREAM_*` timers and limits exist only for private timing
 fixtures and are not part of the launch configuration.
+
+**Request census (patch 71).** The scheduler's status lines, `GET /v1/loads`
+and Prometheus now describe the same live request set. Each unique scheduler
+RID is in exactly one bucket:
+
+| field | meaning |
+| --- | --- |
+| `num_running_reqs` | admitted requests in a forward batch; equals prefill + generation |
+| `num_prefill_reqs` | running extend/chunked rows |
+| `num_generation_reqs` | running decode/verify rows |
+| `num_queued_reqs` | waiting queue plus grammar and HiCache/storage prefetch waits |
+| `num_blocked_reqs` | abort received, ordinary cleanup not yet done |
+| `num_finishing_reqs` | terminal result recorded, scheduler not released it yet |
+| `num_live_reqs` | running + queued + blocked + finishing |
+
+The batch lines keep `#running-req:` as the direct running count and append
+`#prefill-req/#generation-req/#queued-req/#blocked-req/#finishing-req`. The
+mixed-batch row/position fields and the token gauges are still forward
+measures, not request counts. `sglang:num_queue_reqs` and
+`sglang:num_grammar_queue_reqs` remain detail gauges; `num_queued_reqs` is the
+bucket that includes them.
+
+The tokenizer reports its own lifecycle separately because it outlives
+scheduler ownership:
+
+* `sglang:num_transport_blocked_reqs` — dispatched children whose exact abort
+  was sent and whose state the scheduler has not yet released.
+* `sglang:num_http_drain_reqs` — requests the scheduler already released whose
+  terminal frame is still being written. This is not scheduler occupancy.
+
+`GET /v1/loads` returns them in a top-level `outward` object; with
+`format=prometheus` it emits `sglang_outward_transport_blocked_reqs` and
+`sglang_outward_http_drain_reqs`. A pending final HTTP send therefore shows
+in `outward.http_drain_reqs` and not in any `loads[*]` count. The CPU evidence
+is `tests/check_request_census.py` (host, both profiles) and
+`tests/check_request_census_export.py` (in image; real collector, SHM
+snapshot, `/v1/loads` and `/metrics`).
 
 `Heartbeat.test_routed_wire_probe` is also runnable against the prior image:
 it reports the legacy `: stream open` then no frame during a 0.9 s scripted

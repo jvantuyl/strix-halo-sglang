@@ -6,6 +6,7 @@ import socket
 import time
 import unittest
 import uuid
+import weakref
 from contextlib import asynccontextmanager, nullcontext
 from http import HTTPStatus
 from types import SimpleNamespace as NS
@@ -217,6 +218,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         m.model_update_lock = NS(reader_lock=nullcontext())  # concurrent readers
         m._validate_and_resolve_lora = AsyncMock()
         m.rid_to_state, m.encoder_dispatch_ready = {}, {}
+        m._outward_streams = weakref.WeakSet()
         m.request_logger = Mock()
         m.request_logger.log_requests = False
         m.request_metrics_exporter_manager = Mock()

@@ -273,6 +273,16 @@ def check_pinned_tree(src: Path, steps: list[tuple[str, str]]) -> int:
         result.returncode == 0,
     )
 
+    # Patch 71 is profile-independent: one request census must hold in both
+    # replays, including the blocked -> retired -> HTTP-drain transition.
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "tests/check_request_census.py"), str(src)]
+    )
+    check(
+        "shared scheduler request census and outward drain separation",
+        result.returncode == 0,
+    )
+
     if "--test-ple-hotset" in sys.argv:
         # Exercise the replayed source before the temporary checkout is removed.
         test = ROOT / "tests/check_ple_hotset_eviction.py"

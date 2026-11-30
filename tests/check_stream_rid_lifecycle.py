@@ -14,6 +14,7 @@ import sys
 import textwrap
 import time
 import unittest
+import weakref
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -144,8 +145,10 @@ def stream_classes():
         "time": time,
         "List": list,
         "Dict": dict,
+        "Tuple": tuple,
         "Optional": object,
         "Iterable": object,
+        "weakref": weakref,
         "AbortReq": abort_req_class(IO_STRUCT),
         # Patch 70's OutwardStream bounds (module constants in the source).
         "OUTWARD_STREAM_MAX_PENDING_CHUNKS": 2048,
@@ -164,6 +167,9 @@ def stream_classes():
             "live_rids",
             "blocked_rids",
             "retired_rids",
+            "note_http_drain_started",
+            "note_http_drained",
+            "http_drain_rids",
             "abort",
             "charge",
             "release",
@@ -182,6 +188,8 @@ def stream_classes():
             "_drop_req_state",
             "_mark_state_dispatched",
             "_release_req_states_on_failure",
+            "outward_request_counts",
+            "_update_outward_census",
         }, ns, out_name="StreamManager",
     )
     return OutwardStream, ManagerBase
@@ -298,6 +306,7 @@ class OutwardStreamTest(unittest.TestCase):
                 self.enable_metrics = False
                 self.metrics_collector = Mock()
                 self.sent = []
+                self._outward_streams = weakref.WeakSet()
 
             def _dispatch_to_scheduler(self, obj):
                 self.sent.append(obj)

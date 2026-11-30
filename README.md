@@ -205,6 +205,15 @@ readable client as a terminal error frame, so a stalled reader no longer keeps
 a decode alive indefinitely. Healthy streaming, usage and nonstreaming
 responses are unchanged.
 
+Scheduler, `/v1/loads` and Prometheus now report one [request
+census](patches/71-request-census.md): unique live request IDs split into
+running (prefill + generation), queued (including grammar and cache waits),
+blocked (abort pending cleanup) and finishing (terminal recorded, not yet
+released). `num_running_reqs` is the direct running count, so a lone chunked
+prefill reports 1 instead of 0. A tokenizer-side transport-blocked count and
+an HTTP-only drain count are reported separately and never counted as
+scheduler occupancy.
+
 Four small patches let SGLang run on gfx1151:
 
 1. **`sgl-kernel/setup_rocm.py`** — allow `gfx1151` in the arch list (upstream guards against anything but `gfx942`/`gfx950`).
