@@ -39,6 +39,17 @@ verification. The server needs `--enable-metrics` and a fresh file store;
 `HICACHE_STORAGE_DIR` (host-reachable) or `HICACHE_TRIAL_CONTAINER` names the
 store to count.
 
+Each request also samples the actual-use counters before and after its
+`/generate`, so the outcome and component units belong to that logical
+request and not to a background batch. A cold arm must add exactly one
+`miss`; the disk restore exactly one `disk` outcome with
+`cached_tokens_details.storage` FULL tokens, one disk Mamba checkpoint and
+`span / page_size` disk QSA pages labelled `co_restore="true"`; the
+device-resident arm exactly one `gpu` outcome with GPU FULL tokens, one GPU
+Mamba checkpoint and GPU QSA pages labelled `co_restore="false"`. A missing
+actual-use series is a failure (the server predates the accounting patch),
+and no arm may add a second outcome for the same request.
+
 `--fixture 96k --disk` is the streamed M2 case: 96,000 IDs from
 `random.Random(96000).choices(range(256, 12000), k=96000)`. The cold arm is
 the fresh reference (its 24 IDs are captured in the same profile); the
@@ -177,6 +188,18 @@ FIXTURES = {
     },
 }
 POOLS = ("kv", "mamba", "indexer")
+USE_SOURCES = ("disk", "host", "gpu")
+USE_OUTCOMES = ("disk", "host", "gpu", "miss")
+USE_OUTCOME_METRIC = "sglang:hicache_request_outcome_total"
+USE_FULL_METRIC = "sglang:hicache_used_full_tokens_total"
+USE_MAMBA_METRIC = "sglang:hicache_used_mamba_checkpoints_total"
+USE_QSA_METRIC = "sglang:hicache_used_qsa_pages_total"
+USE_METRIC_KEYS = (
+    USE_OUTCOME_METRIC,
+    USE_FULL_METRIC,
+    USE_MAMBA_METRIC,
+    USE_QSA_METRIC,
+)
 METRIC_KEYS = (
     "sglang:backuped_tokens_total",
     "sglang:hicache_backup_dropped_tokens_total",
@@ -278,6 +301,111 @@ def metrics() -> dict:
             except ValueError:
                 continue
     return values
+
+
+def use_metrics() -> dict[tuple[str, tuple[tuple[str, str], ...]], float]:
+    """Raw actual-use series, keyed by metric name and its exact labels."""
+    values: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
+    for line in get_text("/metrics").splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        name, brace, rest = line.partition("{")
+        if name not in USE_METRIC_KEYS:
+            continue
+        label_text, sep, value = rest.rpartition("} ")
+        if not brace or not sep:
+            continue
+        labels = []
+        for part in label_text.split(","):
+            key, _, raw = part.partition("=")
+            labels.append((key.strip(), raw.strip().strip('"')))
+        try:
+            values[(name, tuple(labels))] = float(value)
+        except ValueError:
+            continue
+    return values
+
+
+def use_delta(before: dict, after: dict) -> dict:
+    keys = set(before) | set(after)
+    return {
+        key: round(after.get(key, 0.0) - before.get(key, 0.0), 6)
+        for key in keys
+        if abs(after.get(key, 0.0) - before.get(key, 0.0)) > 1e-9
+    }
+
+
+def _use_total(delta: dict, name: str, **want: str) -> float:
+    total = 0.0
+    for (series, labels), value in delta.items():
+        if series != name:
+            continue
+        label_map = dict(labels)
+        if all(label_map.get(key) == value_ for key, value_ in want.items()):
+            total += value
+    return total
+
+
+def use_row(delta: dict) -> dict:
+    return {
+        "outcomes": {
+            outcome: _use_total(delta, USE_OUTCOME_METRIC, outcome=outcome)
+            for outcome in USE_OUTCOMES
+        },
+        "full_tokens": {
+            source: _use_total(delta, USE_FULL_METRIC, source=source)
+            for source in USE_SOURCES
+        },
+        "mamba_checkpoints": {
+            source: _use_total(delta, USE_MAMBA_METRIC, source=source)
+            for source in USE_SOURCES
+        },
+        "qsa_pages": {
+            f"{source}:{co_restore}": _use_total(
+                delta, USE_QSA_METRIC, source=source, co_restore=co_restore
+            )
+            for source in USE_SOURCES
+            for co_restore in ("true", "false")
+        },
+    }
+
+
+def check_use(
+    row: dict,
+    label: str,
+    problems: list[str],
+    *,
+    outcome: str,
+    full: dict[str, int] | None = None,
+    mamba: dict[str, int] | None = None,
+    qsa: dict[tuple[str, str], int] | None = None,
+) -> None:
+    """Require exactly one logical outcome and the expected component units."""
+    full = full or {}
+    mamba = mamba or {}
+    qsa = qsa or {}
+    want_outcomes = {name: (1 if name == outcome else 0) for name in USE_OUTCOMES}
+    want_full = {source: full.get(source, 0) for source in USE_SOURCES}
+    want_mamba = {source: mamba.get(source, 0) for source in USE_SOURCES}
+    want_qsa = {
+        f"{source}:{co_restore}": qsa.get((source, co_restore), 0)
+        for source in USE_SOURCES
+        for co_restore in ("true", "false")
+    }
+    observed = {
+        "outcomes": row["outcomes"],
+        "full_tokens": row["full_tokens"],
+        "mamba_checkpoints": row["mamba_checkpoints"],
+        "qsa_pages": row["qsa_pages"],
+    }
+    expected = {
+        "outcomes": want_outcomes,
+        "full_tokens": want_full,
+        "mamba_checkpoints": want_mamba,
+        "qsa_pages": want_qsa,
+    }
+    if observed != expected:
+        problems.append(f"{label}: actual-use delta {observed} != {expected}")
 
 
 def storage_files() -> list[str]:
@@ -573,10 +701,14 @@ def disk_arm(args, fixture: str) -> tuple[dict, list[str]]:
                 f"{min_free} B required for fixture {fixture}"
             ]
 
+    use_before = use_metrics()
     cold, cold_problems = request(
         "disk-a", 0, "disk_cold_a", args.salt_prefix, prompt_ids, spec["reference"]
     )
+    cold_use = use_row(use_delta(use_before, use_metrics()))
     result["cold"] = cold
+    result["cold_use"] = cold_use
+    check_use(cold_use, "disk cold", problems, outcome="miss")
     cold_ids = cold["output_ids"]
     problems.extend(f"cold: {p}" for p in cold_problems)
 
@@ -666,6 +798,7 @@ def disk_arm(args, fixture: str) -> tuple[dict, list[str]]:
     if not eviction["storage_intact"]:
         problems.append("private GPU eviction changed the file record")
 
+    use_before = use_metrics()
     restore, restore_problems = request(
         "disk-a",
         expected_cached,
@@ -674,7 +807,20 @@ def disk_arm(args, fixture: str) -> tuple[dict, list[str]]:
         prompt_ids,
         reference=None,
     )
+    restore_use = use_row(use_delta(use_before, use_metrics()))
     result["restore"] = restore
+    result["restore_use"] = restore_use
+    check_use(
+        restore_use,
+        "disk restore",
+        problems,
+        outcome="disk",
+        full={"disk": expected_cached},
+        mamba={"disk": 1},
+        qsa={
+            ("disk", "true"): expected_cached // spec["endpoint_page"],
+        },
+    )
     problems.extend(f"disk: {p}" for p in restore_problems)
     details = restore["cached_tokens_details"]
     if details.get("storage") != expected_cached:
@@ -912,17 +1058,33 @@ def main() -> int:
         return 2
 
     spec = FIXTURES[args.fixture]
+    parity_page = server.get("page_size") or 64
     arms = {}
     for salt, label, cached in (
         ("parity-a", "cold_a", 0),
         ("parity-b", "cold_b", 0),
         ("parity-a", "device_a", spec["expected_cached"]),
     ):
+        use_before = use_metrics()
         row, arm_problems = request(
             salt, cached, label, args.salt_prefix, prompt_ids, spec["reference"]
         )
+        use = use_row(use_delta(use_before, use_metrics()))
+        row["use"] = use
         arms[label] = row
         problems.extend(f"{label}: {p}" for p in arm_problems)
+        if label == "device_a":
+            check_use(
+                use,
+                label,
+                problems,
+                outcome="gpu",
+                full={"gpu": spec["expected_cached"]},
+                mamba={"gpu": 1},
+                qsa={("gpu", "false"): spec["expected_cached"] // parity_page},
+            )
+        else:
+            check_use(use, label, problems, outcome="miss")
 
     device_cached = spec["expected_cached"]
     if arms["device_a"]["cached_tokens_details"].get("device") != device_cached:

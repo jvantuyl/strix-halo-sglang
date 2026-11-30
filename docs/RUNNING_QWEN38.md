@@ -150,6 +150,7 @@ part of the rollback.
 | [69](../patches/69-stream-rid-lifecycle.md) | Exact-RID outward stream seam: `AbortReq.exact_rids` with `matches(rid)` (exact set, no prefix match); `OutwardStream` registers a child only at real dispatch and retires it through the ordinary `rid_to_state` removal; `abort_outward_stream`/`_abort_rids_exact` send one idempotent exact abort for the still-live dispatched children; failure cleanup uses the exact path | Both profiles. The administrative `abort_request(rid)`/`abort_all` prefix contract is unchanged, including the pin's deferred chunked-prefill retry by the target request's own RID; only `exact_rids` aborts replay their saved set after the chunk. That keeps a request admitted between an administrative deferral and its retry from being swept. Every selection, capacity, cache and serving setting is unchanged. A repeated failure or a racing finish no longer re-aborts or prefix-sweeps unrelated live RIDs, and a blocked child stays counted until the scheduler's cleanup/ack. `tests/check_stream_rid_lifecycle.py` drives the real `Scheduler.abort_request`, the deferred chunked retry and tokenizer lifecycle; the in-image `check_prefill_heartbeat.py` case covers the Pickle-over-ZMQ dispatch and abort echo. |
 | [70](../patches/70-bounded-outward-stream.md) | Bounded outward streaming: per-response pending chunk/byte budget charged at the producer handoff and released only after the ASGI body write completes; `BoundedStreamingResponse` write deadline; independent finite first-model-content and heartbeat count/elapsed clocks; every failure goes through patch 69's exact-RID abort and becomes the client's terminal error frame | Both profiles. A connected client that stops reading is aborted instead of decoding forever and growing `out_list` without limit; a write that never completes closes its own connection at the deadline. Accepted terminal output stays charged through its own send; an over-budget terminal is replaced by the explicit error terminal instead of being sent as a success (its retired RID cannot echo, so the adapter formats the failure locally). That replacement has empty model output and is rebuilt only from an allowlisted scalar `id`/usage set plus the abort finish reason; payload-bearing metadata (`hidden_states`, `routed_experts`, logprobs, sampling data), `prompt_token_ids` and every other key are dropped, which also bounds native `/generate`'s direct JSON serialization. The outward first-model-content deadline also covers the hidden `n > 1` warmup; warmup output, comments and setup frames never satisfy or extend it. Healthy streaming, validation, usage, error and nonstreaming behavior are unchanged; defaults (2048 chunks / 32 MiB / 120 s write / 1800 s content / 512 heartbeats / 1800 s) leave room for slow links and long contexts and are overridable only through the documented `SGLANG_OUTWARD_STREAM_*` timers for fixtures. `tests/check_prefill_heartbeat.py` covers a held ASGI write, a healthy peer, byte and deadline expiry, setup-only first content, a charged terminal, an over-budget terminal, a metadata/prompt-ID-only overflow, a non-finishing warmup with and without heartbeat comments, both heartbeat caps, and raw ASGI wire contracts that count every finish-bearing frame for completions (one stop, one usage, sole `[DONE]`), Anthropic messages (input usage, one `message_delta` with stop reason/output usage, sole `message_stop`) and native `/generate` (one finish JSON frame with finish reason and token counts, sole `[DONE]`), plus `/v1/responses`; `tests/check_stream_rid_lifecycle.py` covers the budget arithmetic on host Python. |
 | [71](../patches/71-request-census.md) | One scheduler-owned request census: unique live RIDs partitioned into running (prefill + generation, mixed batches split by `decoding_reqs`), queued (waiting, grammar and cache waits), blocked (abort pending the ordinary cleanup) and finishing (terminal recorded, not yet released); `num_running_reqs` is the direct running count; `/v1/loads`, Prometheus and the batch log lines use the same fields. Tokenizer transport-blocked and HTTP-only drain are separate | Both profiles. Selection, capacity, cache, scheduler flags and serving settings are unchanged. A lone chunked prefill reports running 1 (prefill 1, generation 0) instead of the pin's forward-row 0; a mixed 1-prefill + 4-decode batch reports 5/1/4; a forwarded request ID is counted once; an aborted request stays blocked through its final forward and leaves only when cleanup removes it; a non-abort finished row is finishing until the batch filter. New `sglang:num_{prefill,generation,queued,blocked,finishing,live}_reqs` gauges and `#prefill-req/#generation-req/#queued-req/#blocked-req/#finishing-req` log fields; `sglang:num_transport_blocked_reqs` and `sglang:num_http_drain_reqs` plus `/v1/loads` `outward` are tokenizer-owned. HTTP-only drain is owned by the outer `BoundedStreamingResponse`: it stays visible through the adapter's finish, usage and `[DONE]` sends and clears once on completion or teardown (a non-streaming result clears at its tokenizer generator). `tests/check_request_census.py` runs in both replays; `tests/check_request_census_export.py` drives the real collector, SHM snapshot, `/v1/loads` and `/metrics` routes in the image. |
+| [72](../patches/72-hicache-actual-use.md) | Actual HiCache use per logical request: one provisional attribution at the final admitted splice, committed once after the first target prompt extend (not draft/verify/decode-only, chunk continuations or retracts); one exclusive `disk`/`host`/`gpu`/`miss` outcome plus separate logical units `sglang:hicache_used_full_tokens_total{source}`, `..._mamba_checkpoints_total{source}` and `..._qsa_pages_total{source,co_restore}` | Trial profile only; the production profile asserts the module and every scheduler/cache/collector anchor are untouched. Lookup, staging, ACK, transfer-only waits and pre-forward aborts credit nothing; a GPU FULL span with a disk-restored Mamba checkpoint is one `disk` request with GPU FULL and one disk Mamba checkpoint, not a disk FULL token count. QSA pages carry `co_restore=true` for host/disk anchors and `false` for device-resident ones. Physical `load_back_*`/`hicache_backup_*`/staging/eviction series are unchanged. `tests/check_hicache_disk.py` drives real-file adoption, once-only, cancellation, four outcomes and the mixed case; `tests/check_hicache_use_export.py` scrapes the real collector and `/metrics` route without a GPU; `tests/live_hicache_short_parity.py` asserts one `miss` per cold arm, one `gpu` for the device arm and one `disk` for the disk restore on the fixed parity fixtures. |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
@@ -917,6 +918,79 @@ CPU regression is `tests/check_hicache_eviction_metrics.py`; the staged-image
 fixture `tests/check_hicache_eviction_export.py` drives the real backend,
 collector and `/metrics` route with no model, GPU or listening port and prints
 the exact samples.
+
+### HiCache trial: reading actual-use counters
+
+These four families answer a different question from the physical
+write/restore/staging/eviction series: what a **logical request actually
+consumed at its first target prompt forward**, and from which tier. They are
+credited once per request, after that forward returns; a lookup, a staged
+fetch, an ACK, a transfer-only wait or a pre-forward abort credits nothing,
+and chunk continuations, retractions and later re-admits do not credit the
+same request again. The counters carry the radix collector's scheduler labels
+(`tp_rank`, `pp_rank`, `dp_rank`) plus their logical dimension:
+
+- `sglang:hicache_request_outcome_total{outcome}` with `outcome` =
+  `disk`, `host`, `gpu` or `miss`. Exactly one outcome is added per request
+  that reaches first prefill. The deepest tier any consumed component came
+  from wins, so a request with GPU-resident FULL pages and a disk-restored
+  Mamba checkpoint is a `disk` request. Summed over `outcome`, this is the
+  number of logical requests that reached first prefill, not forward rows and
+  not the number of matched tokens.
+- `sglang:hicache_used_full_tokens_total{source}`: FULL KV prompt tokens
+  actually consumed, by the source of the adopted span. A request can be a
+  `disk` outcome while its FULL tokens are credited to `gpu`; these are
+  tokens, not bytes, files or staging slots.
+- `sglang:hicache_used_mamba_checkpoints_total{source}`: one request-level
+  Mamba recurrent state per request, by source. One checkpoint is not one
+  layer copy and not one transfer.
+- `sglang:hicache_used_qsa_pages_total{source,co_restore}`: compressed-indexer
+  sidecar pages tied to adopted FULL anchor pages, in pages. `co_restore=true`
+  means the page was restored together with a host or disk FULL anchor;
+  `false` means the anchor page was already device-resident and was not a
+  restore. QSA pages are not tokens and are not counted from a transfer.
+
+No series is derived from another, and none of these counters feed the
+physical `load_back_*`, `hicache_backup_*`, staging or file-eviction series.
+A restart starts every counter at zero; there is no persistent state or
+backfill.
+
+Typical operator reads on the trial or adopted deployment:
+
+```promql
+# Requests reaching first prefill per second, by actual deepest source
+sum by (outcome) (rate(sglang:hicache_request_outcome_total[5m]))
+
+# Share of first-prefill requests that were a disk restore
+sum(rate(sglang:hicache_request_outcome_total{outcome="disk"}[5m]))
+  / sum(rate(sglang:hicache_request_outcome_total[5m]))
+
+# Logical FULL tokens consumed from each source (tokens/s)
+sum by (source) (rate(sglang:hicache_used_full_tokens_total[5m]))
+
+# Disk-restored Mamba checkpoints and their co-restored QSA pages
+sum(rate(sglang:hicache_used_mamba_checkpoints_total{source="disk"}[5m]))
+sum by (co_restore) (rate(sglang:hicache_used_qsa_pages_total[5m]))
+```
+
+An `outcome="miss"` rate is the cold-prefill rate; if FULL tokens are
+credited while an outcome looks surprising, read the component sources
+separately rather than inferring one from the outcome. For example, a `disk`
+request with `used_full_tokens_total{source="gpu"}` is the mixed
+GPU-FULL + disk-Mamba case, not a disk FULL token count. The semantics and
+test coverage are in
+[patches/72-hicache-actual-use.md](../patches/72-hicache-actual-use.md). The
+CPU regressions are `tests/check_hicache_disk.py` (real-file adoption,
+once-only, cancellation, four outcomes and mixed components) and
+`tests/check_hicache_use_export.py` (real collector and `/metrics` route with
+no model, GPU or listening port); the live fixed-fixture deltas come from
+`tests/live_hicache_short_parity.py`.
+
+Evidence limits: the CPU cases prove the accounting and export contract, and
+the live cases prove the deltas on the exact fixed Qwen parity fixtures under
+this host's audited flags. They do not establish general output equivalence
+for arbitrary prompts, other models, other page sizes, a different
+Mamba/QSA layout or a multi-rank deployment.
 
 ### HiCache trial: streamed 96k disk qualification (M2)
 

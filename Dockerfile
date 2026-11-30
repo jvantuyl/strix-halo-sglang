@@ -656,3 +656,15 @@ RUN python3 /tmp/patch_outward_stream_bounds.py && rm /tmp/patch_outward_stream_
 # selection, capacity, cache and serving behaviour are unchanged.
 COPY patches/patch_request_census.py /tmp/patch_request_census.py
 RUN python3 /tmp/patch_request_census.py && rm /tmp/patch_request_census.py
+
+# --- patch 72: actual HiCache use per logical request (trial profile only) ---
+# The trial exports physical backups/load-backs and admission-time expected
+# hits, but not whether a request actually consumed adopted state at its first
+# target prompt forward.  Build a provisional attribution at the final
+# admitted splice and commit it once, in run_batch, after the extend forward:
+# one disk/host/gpu/miss outcome plus separate logical FULL tokens, Mamba
+# checkpoints and QSA pages (with an explicit co_restore label).  Lookup,
+# staging, ACK and transfer paths never credit.  The production profile
+# asserts the pin's scheduler/cache/collector are untouched.
+COPY patches/patch_hicache_actual_use.py /tmp/patch_hicache_actual_use.py
+RUN python3 /tmp/patch_hicache_actual_use.py && rm /tmp/patch_hicache_actual_use.py

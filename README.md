@@ -103,6 +103,25 @@ for semantics and example queries. The CPU regression is
 `tests/check_hicache_eviction_export.py` drives the real backend, storage
 collector and `/metrics` route and prints the exact samples.
 
+Actual logical use is separate from those physical series. After a request's
+first target prompt forward, the trial credits exactly one
+`sglang:hicache_request_outcome_total{outcome}` (`disk`, then `host`, then
+`gpu`, else `miss`; deepest consumed component wins) and its component units:
+`sglang:hicache_used_full_tokens_total{source}` in FULL prompt tokens,
+`sglang:hicache_used_mamba_checkpoints_total{source}` in request-level
+recurrent states, and `sglang:hicache_used_qsa_pages_total{source,co_restore}`
+in compressed-indexer pages (`co_restore=true` for host/disk anchors,
+`false` for device-resident ones). Lookup, staging, ACK, transfer-only waits
+and pre-forward aborts credit nothing; chunks, retractions and later
+re-admits do not credit the same request twice. A GPU FULL span with a
+disk-restored Mamba checkpoint is one `disk` request with GPU FULL and one
+disk Mamba checkpoint, not disk FULL tokens. These counters never derive from
+or replace the physical byte/transfer counters. See
+[reading actual-use counters](docs/RUNNING_QWEN38.md#hicache-trial-reading-actual-use-counters).
+The CPU regression is `tests/check_hicache_disk.py`; the private GPU-free
+image fixture `tests/check_hicache_use_export.py` drives the real collector
+and `/metrics` route.
+
 Verified on 2026-11-29 with exact 24-output-token parity against fresh cold
 runs at 1,984, 95,936 and 262,080 cached tokens restored from `storage` only,
 and zero host-owned prefixes after drain. These are fixed synthetic fixtures:

@@ -157,6 +157,8 @@ ComponentType = importlib.import_module(
     "sglang.srt.mem_cache.unified_cache.component_type"
 ).ComponentType
 
+actual_use = importlib.import_module("sglang.srt.mem_cache.hicache_actual_use")
+
 
 class _StubPoolStorageResult:
     def __init__(self):
@@ -2326,6 +2328,319 @@ def test_finished_protected_prefix() -> None:
     )
 
 
+class _UseRecorder:
+    """Recording stand-in for RadixCacheMetricsCollector's use methods."""
+
+    def __init__(self):
+        self.outcomes: dict[str, int] = {}
+        self.full: dict[str, int] = {}
+        self.mamba: dict[str, int] = {}
+        self.qsa: dict[tuple[str, str], int] = {}
+        self.calls = 0
+
+    def increment_hicache_request_outcome(self, outcome):
+        self.calls += 1
+        self.outcomes[outcome] = self.outcomes.get(outcome, 0) + 1
+
+    def increment_hicache_used_full_tokens(self, num_tokens, source):
+        self.calls += 1
+        self.full[source] = self.full.get(source, 0) + num_tokens
+
+    def increment_hicache_used_mamba_checkpoints(self, num_checkpoints, source):
+        self.calls += 1
+        self.mamba[source] = self.mamba.get(source, 0) + num_checkpoints
+
+    def increment_hicache_used_qsa_pages(self, num_pages, source, co_restore):
+        self.calls += 1
+        key = (source, "true" if co_restore else "false")
+        self.qsa[key] = self.qsa.get(key, 0) + num_pages
+
+    def snapshot(self):
+        return (
+            dict(self.outcomes),
+            dict(self.full),
+            dict(self.mamba),
+            dict(self.qsa),
+        )
+
+
+def _use_req():
+    return types.SimpleNamespace(
+        cache_use_pending=None,
+        cache_use_committed=False,
+    )
+
+
+def test_actual_use_real_file_adoption() -> None:
+    print("actual HiCache use: real file adoption and once-only commit:")
+    env = make_pipeline()
+    write_node(env)
+    req, *_rest, planned = stage_fetch(env)
+    check("the staged disk plan is built", planned)
+    loaded = load_back(env, req)
+    check(
+        "the real file restore commits the admitted span",
+        loaded is not None and len(loaded[0]) == NUM_TOKENS,
+        f"loaded={None if loaded is None else len(loaded[0])}",
+    )
+    check(
+        "the adopted request records a storage-only compound restore",
+        req.host_hit_is_storage
+        and req.storage_hit_length == NUM_TOKENS
+        and req.mamba_host_hit_length == 1,
+        f"storage={req.storage_hit_length} host={req.host_hit_length} "
+        f"mamba={req.mamba_host_hit_length} is_storage={req.host_hit_is_storage}",
+    )
+
+    collector = _UseRecorder()
+    actual_use.note_admission(
+        req,
+        device_full_tokens=0,
+        host_full_tokens=0,
+        storage_full_tokens=req.storage_hit_length,
+        mamba_source="disk",
+        page_size=PAGE_SIZE,
+        qsa_present=True,
+    )
+    check("admission/staging alone credits nothing", collector.snapshot() == ({}, {}, {}, {}))
+    check(
+        "no outcome before the prompt forward",
+        getattr(req, "cache_use_committed", False) is False,
+    )
+
+    actual_use.commit_admitted_use(req, collector)
+    check(
+        "the first target prompt forward credits exactly one disk outcome",
+        collector.outcomes == {"disk": 1},
+        repr(collector.outcomes),
+    )
+    check(
+        "FULL is credited in logical tokens from disk",
+        collector.full == {"disk": NUM_TOKENS},
+        repr(collector.full),
+    )
+    check(
+        "Mamba is credited as one disk checkpoint",
+        collector.mamba == {"disk": 1},
+        repr(collector.mamba),
+    )
+    check(
+        "QSA is credited in pages and labelled a disk co-restore",
+        collector.qsa == {("disk", "true"): NUM_PAGES},
+        repr(collector.qsa),
+    )
+    check(
+        "component units stay separate: pages are not counted as tokens",
+        NUM_PAGES != NUM_TOKENS and collector.full == {"disk": NUM_TOKENS},
+    )
+
+    before = collector.snapshot()
+    actual_use.commit_admitted_use(req, collector)
+    actual_use.note_admission(
+        req,
+        device_full_tokens=NUM_TOKENS,
+        host_full_tokens=0,
+        storage_full_tokens=0,
+        mamba_source="gpu",
+        page_size=PAGE_SIZE,
+        qsa_present=True,
+    )
+    actual_use.discard_admission(req)
+    actual_use.commit_admitted_use(req, collector)
+    check(
+        "a second forward/re-admission never credits the logical request again",
+        collector.snapshot() == before,
+    )
+
+
+def test_actual_use_cancel_before_forward() -> None:
+    print("actual HiCache use: cancellation before first prompt work:")
+    collector = _UseRecorder()
+    req = _use_req()
+    actual_use.note_admission(
+        req,
+        device_full_tokens=0,
+        host_full_tokens=0,
+        storage_full_tokens=0,
+        mamba_source=None,
+        page_size=PAGE_SIZE,
+        qsa_present=True,
+    )
+    check("a provisional miss exists before the forward", req.cache_use_pending is not None)
+    actual_use.discard_admission(req)
+    check(
+        "a pre-forward abort drops the provisional attribution",
+        req.cache_use_pending is None,
+    )
+    check(
+        "a cancelled request credits nothing",
+        actual_use.commit_admitted_use(req, collector) is None
+        and collector.snapshot() == ({}, {}, {}, {}),
+    )
+    untouched = _use_req()
+    check(
+        "a transfer-only request that never reaches admission credits nothing",
+        actual_use.commit_admitted_use(untouched, collector) is None
+        and collector.snapshot() == ({}, {}, {}, {}),
+    )
+
+
+def test_actual_use_outcomes_and_mixed_sources() -> None:
+    print("actual HiCache use: four exclusive outcomes and mixed components:")
+
+    def drive(collector, **kwargs):
+        req = _use_req()
+        actual_use.note_admission(
+            req, page_size=PAGE_SIZE, qsa_present=True, **kwargs
+        )
+        return actual_use.commit_admitted_use(req, collector)
+
+    collector = _UseRecorder()
+    drive(
+        collector,
+        device_full_tokens=0,
+        host_full_tokens=0,
+        storage_full_tokens=0,
+        mamba_source=None,
+    )
+    drive(
+        collector,
+        device_full_tokens=NUM_TOKENS,
+        host_full_tokens=0,
+        storage_full_tokens=0,
+        mamba_source="gpu",
+    )
+    drive(
+        collector,
+        device_full_tokens=0,
+        host_full_tokens=NUM_TOKENS,
+        storage_full_tokens=0,
+        mamba_source="host",
+    )
+    drive(
+        collector,
+        device_full_tokens=0,
+        host_full_tokens=0,
+        storage_full_tokens=NUM_TOKENS,
+        mamba_source="disk",
+    )
+    check(
+        "exactly the four outcomes are credited once each",
+        collector.outcomes == {"miss": 1, "gpu": 1, "host": 1, "disk": 1},
+        repr(collector.outcomes),
+    )
+    check(
+        "the four exclusive outcome deltas sum to the requests reaching prefill",
+        sum(collector.outcomes.values()) == 4,
+        repr(collector.outcomes),
+    )
+    check(
+        "FULL units carry the real source",
+        collector.full == {"gpu": NUM_TOKENS, "host": NUM_TOKENS, "disk": NUM_TOKENS},
+        repr(collector.full),
+    )
+    check(
+        "QSA co-restores are explicit and never inflate FULL tokens",
+        collector.qsa
+        == {
+            ("gpu", "false"): NUM_PAGES,
+            ("host", "true"): NUM_PAGES,
+            ("disk", "true"): NUM_PAGES,
+        },
+        repr(collector.qsa),
+    )
+
+    # Controlled mixed-tier case. The GPU FULL boundary is simulated: this CPU
+    # fixture cannot move real device cache. The disk Mamba source is the
+    # adoption path exercised by the real-file case above.
+    mixed = _UseRecorder()
+    drive(
+        mixed,
+        device_full_tokens=NUM_TOKENS,
+        host_full_tokens=0,
+        storage_full_tokens=0,
+        mamba_source="disk",
+    )
+    check(
+        "GPU FULL + disk Mamba credits exactly one disk request outcome",
+        mixed.outcomes == {"disk": 1},
+        repr(mixed.outcomes),
+    )
+    check(
+        "the adopted FULL span is credited to GPU",
+        mixed.full == {"gpu": NUM_TOKENS},
+        repr(mixed.full),
+    )
+    check(
+        "there are zero disk FULL tokens in the mixed case",
+        mixed.full.get("disk", 0) == 0,
+        repr(mixed.full),
+    )
+    check(
+        "the recurrent state is credited as one disk Mamba checkpoint",
+        mixed.mamba == {"disk": 1},
+        repr(mixed.mamba),
+    )
+
+
+def test_actual_use_wiring() -> None:
+    print("actual HiCache use: candidate admission/forward/export wiring:")
+    policy = (ROOT / "srt/managers/schedule_policy.py").read_text()
+    account_at = policy.index("def _account_prefill_cache_admission(")
+    note_at = policy.index("note_hicache_use_admission(", account_at)
+    finish_at = policy.index("finish_storage_prefetch_admission(", account_at)
+    check(
+        "the provisional attribution is built at the committed admission",
+        account_at < note_at < finish_at,
+    )
+    check(
+        "the Mamba source follows the real held slot, not a promised hit",
+        "if req.mamba_host_hit_length > 0 and req.kv.holds_mamba:" in policy
+        and 'mamba_source = "disk" if req.host_hit_is_storage else "host"' in policy
+        and 'elif req.kv.holds_mamba:\n                mamba_source = "gpu"' in policy,
+    )
+    check(
+        "QSA pages are gated on the real indexer sidecar pool",
+        'str(getattr(spec, "pool_name", "")) == "indexer"' in policy,
+    )
+
+    scheduler = (ROOT / "srt/managers/scheduler.py").read_text()
+    commit_def = scheduler.index("def _commit_hicache_use(")
+    run_batch_at = scheduler.index("def run_batch(")
+    call_at = scheduler.index("self._commit_hicache_use(batch)", commit_def)
+    ret_at = scheduler.index("ret = batch_result", call_at)
+    check(
+        "the commit hook is defined before run_batch and called once inside it",
+        commit_def < run_batch_at < call_at < ret_at
+        and scheduler.count("self._commit_hicache_use(batch)") == 1,
+    )
+    check(
+        "draft, verify and decode-only forwards never commit",
+        "forward_mode.is_extend_without_speculative()" in scheduler
+        and "decoding_ids = {id(req) for req in (batch.decoding_reqs or ())}" in scheduler,
+    )
+
+    batch = (ROOT / "srt/managers/schedule_batch.py").read_text()
+    check(
+        "every request starts uncommitted and a pending attribution dies on retract",
+        "self.cache_use_pending = None\n        self.cache_use_committed = False" in batch
+        and "if not self.cache_use_committed:" in batch,
+    )
+
+    collector = (ROOT / "srt/observability/metrics_collector.py").read_text()
+    for name in (
+        "sglang:hicache_request_outcome_total",
+        "sglang:hicache_used_full_tokens_total",
+        "sglang:hicache_used_mamba_checkpoints_total",
+        "sglang:hicache_used_qsa_pages_total",
+    ):
+        check(f"{name} is exported", name in collector)
+    check(
+        "the QSA series carries an explicit co_restore label",
+        'labelnames=list(labels.keys()) + ["source", "co_restore"]' in collector,
+    )
+
+
 def main() -> int:
     try:
         test_round_trip()
@@ -2340,6 +2655,10 @@ def main() -> int:
         test_recurrent_terminal_split()
         test_recurrent_endpoint_depth()
         test_finished_protected_prefix()
+        test_actual_use_real_file_adoption()
+        test_actual_use_cancel_before_forward()
+        test_actual_use_outcomes_and_mixed_sources()
+        test_actual_use_wiring()
     finally:
         for directory in _TEMP_DIRS:
             shutil.rmtree(directory, ignore_errors=True)
