@@ -1,24 +1,27 @@
 # Mixed-block prefill graph capture (no-go, narrow segment only)
 
-**Outcome: bounded no-go for capturing the real mixed forward.** On the
+**Outcome: no full mixed replay on the tested configuration.** On the
 validated fixed NEXTN Qwen control, a matched pure `1 x 1856` prefill and a
 matched mixed `1 x 1856 + 4 x 1` prefill were both measured as single eager
 model forwards. The mixed forward exists as `ForwardMode.MIXED` and is
 rewritten to EXTEND inside the eager runner; no prefill graph runner is
-built, and the captured verify graph is decode-shaped and cannot run it. The
-only supported full-prefill backend that accepts mixed chunking is the
-breakable segmented backend, which is the piecewise family this stretch
-excluded, is not validated on gfx1151, and needs attention metadata and the
-LM-head tail executed outside the captured body. Asking for the plain full
-backend while mixed chunking is on aborts at capture time
+built in the eager control, and the captured verify graph is decode-shaped
+and cannot run it. With mixed chunking on, the startup guard rejects `full`
+before any full mixed replay and explicitly requires `breakable`
 (`Mixed chunk prefill requires the breakable prefill CUDA graph backend`).
+The guard admits the segmented `breakable` backend, but it was not attempted,
+so its compatibility on the tested gfx1151/Qwen stack remains unestablished.
+The trial contract was not to force an incompatible piecewise mode, not to
+exclude piecewise capture outright.
 
-One narrow, real, fixed-width segment was then captured and replayed at the
-exact mixed shape (a full-attention `o_proj`, `1860 x 6144`). Its replays with
-changed inputs are bit-identical to eager, but it is 1.74 ms of a ~2.28 s
-mixed forward, and adding the input/output copies makes it slower than eager
-(2.03 ms / 2.14 ms). No serving change, flag or model edit was made; eager
-remains the default and no later stretch is admitted.
+After the real mixed forward returned, one fixed-width projection from that
+forward (a full-attention `o_proj`, `1860 x 6144`) was captured and replayed
+in isolation. Replays with changed tensor values, not fresh request state,
+were bit-identical to eager. The projection took 1.737 ms eager versus
+2.028 ms with replay and copy-in, or 2.143 ms with replay, copy-in and an
+output clone, against a ~2.28 s eager mixed forward. No serving change, flag
+or model edit was made; eager remains the default and no later stretch is
+admitted.
 
 ## Identities and scope
 
@@ -75,8 +78,9 @@ Mixed batch, prefill rows/positions: 1/1856, decode rows/positions: 4/4,
   ... cuda graph: False
 ```
 
-The scratch forward probe (wrapping `ModelRunner._forward_raw`, CUDA-synced
-after the call) recorded the exact batch tensors behind those lines:
+The scratch forward probe recorded the exact batch tensors behind those
+lines. It measured host wall time around `ModelRunner._forward_raw` and
+synchronized the device after the call before stopping the timer:
 
 | arm | mode | `extend_seq_lens_cpu` | `extend_prefix_lens_cpu` | `num_tokens` | `can_run_graph` |
 |---|---|---|---|---:|---|
@@ -96,13 +100,12 @@ whole-model forward covering all 1,860 positions.
 | mixed MIXED 1860 (4 decode rows) | 2274.3, 2279.2, 2283.3 | 3.3365, 3.3921, 4.1932 |
 | mixed trigger (same shape) | 2274.5 | 3.5360 |
 
-Adding four decoding rows did not slow the forward in this run; the mixed
-forwards were 53-87 ms faster than every pure forward. The arms ran in the
-order pure then mixed on one boot, so that gap is consistent with warm-up
-drift and is not attributed to mixed batching or to a graph (neither arm used
-one). Mixed request latency is not like-for-like either: it includes launching
-and waiting for the four peers. The matched comparison is the forward probe,
-and both forwards are eager.
+The synchronized host wall timings for the mixed forwards were 53–87 ms
+lower than those for the pure forwards. The arms ran pure first, then mixed
+on one boot, so warm-up drift could explain the gap. Both measured forwards
+were eager; these timings do not establish a speedup from mixed batching
+or for the workload. Mixed request latency is not like-for-like either: it
+includes launching and waiting for the four peers.
 
 ## Why there is no supported whole-forward mixed capture
 
@@ -128,16 +131,17 @@ and both forwards are eager.
 
   at `prefill_cuda_graph_runner.py:292`, after model and GQA resolution, so
   the mixed-chunk guard is the first hard gate and not a size or memory
-  failure. The container exited 137 because the scheduler's own
-  `kill_process_tree` ran after the child failed; teardown and VRAM readback
-  were clean.
-- The `breakable` backend (the only one the assert admits) is the segmented
-  family excluded here: its own module docstring describes "segmented
+  failure. No full mixed replay completed. The container exited 137 because
+  the scheduler's own `kill_process_tree` ran after the child failed;
+  teardown and VRAM readback were clean.
+- The guard admits `breakable`, whose module docstring describes "segmented
   capture ... replays it with live batch metadata; ... attention metadata and
   the LM-head/logits tail outside the captured body", and the runner
-  recomputes forward metadata for replay. It is also CUDA-only as the default
-  prefill backend (`default_prefill_backend`), is not validated on gfx1151,
-  and `tc_piecewise` is auto-disabled on HIP.
+  recomputes forward metadata for replay. Default selection in
+  `default_prefill_backend` and HIP's auto-disable of `tc_piecewise` do not
+  establish whether explicitly selecting `breakable` works on HIP. No
+  `breakable` arm was attempted, so compatibility on this gfx1151/Qwen
+  stack was not established.
 - Turning mixed chunking off would remove the schedule under test: the
   scheduler would no longer merge a prefill chunk with decoding requests, so
   there would be no mixed forward to capture. The mission's normal recurrent,
@@ -152,23 +156,25 @@ and both forwards are eager.
 
 ## Narrow segment: the one real capture that works
 
-The probe captured a real fixed-width module call from inside the measured
-mixed forward, after that forward had returned, on a side stream
-(`torch.cuda.CUDAGraph`), and replayed it with changed inputs:
+The probe took a real fixed-width module call from the measured mixed
+forward and, after that forward returned, captured the projection in
+isolation on a side stream (`torch.cuda.CUDAGraph`):
 
 - Module: `model.layers.3.o_proj`, class `RowParallelLinear` (full-attention
   decoder layer), input `[1860, 6144]` bf16, output structure `tuple`.
 - Capture: 3 eager warmup iterations, then capture; replay 2 and 3 used
-  different inputs (`replay_inputs_differ=true`) and returned outputs
-  bit-identical to eager (`max_abs_diff = 0.0` on both).
+  different input tensor values (`replay_inputs_differ=true`), not fresh
+  request state, and returned outputs bit-identical to eager
+  (`max_abs_diff = 0.0` on both).
 - Timings at that shape: eager 1.737 ms; replay only 1.628 ms (-6.3%,
   launch-overhead amortization); replay + copy-in 2.028 ms (+16.7%);
-  replay + copy-in/out 2.143 ms (+23.4%); overhead over eager 0.291 ms.
-- Share: 1.74 ms is 0.08% of the ~2.28 s mixed forward. Even capturing every
-  such projection would not move the forward measurably, and with the
-  mandatory copies it would be slower. Avoiding the copy would require the
-  producing attention layer to write directly into the graph's static input
-  buffer, i.e. a model-wide buffer-binding change, not a narrow seam.
+  replay + copy-in + output clone 2.143 ms (+23.4%); replay + copy-in
+  was 0.291 ms slower than eager.
+- Share: 1.74 ms is 0.08% of the ~2.28 s mixed forward. The isolated replay
+  with copies was slower than eager; no forward or workload speedup was
+  measured. Avoiding the measured input copy by having the producing
+  attention layer write directly into the graph's static input buffer would
+  require a buffer-binding change beyond this narrow seam.
 
 A first calibration run was discarded: its "mixed" batch held 11 decoders
 (1,867 positions) and the segment fired at a 122-row warmup forward. The
@@ -180,8 +186,9 @@ both show `1/1856` prefill plus `4/4` decode rows.
 - No captured mixed forward exists, so there is no graph-vs-eager mixed
   forward comparison, no captured-vs-eager output parity over multiple
   mixed requests, and no changed-request-state check through a mixed replay.
-- No breakable/piecewise arm (excluded by scope) and no mixed-chunk-disabled
-  arm (it deletes the mixed schedule rather than capturing it).
+- No `breakable` arm was attempted, and its compatibility on this
+  gfx1151/Qwen stack remains unknown. No mixed-chunk-disabled arm was run
+  (it removes the mixed schedule rather than capturing it).
 - The segment result is one module at one shape, one shot. It was not swept
   across layers or shapes and was not integrated into any serving path.
 - No route-level or storage-prefetch measurement under a captured path.
@@ -193,9 +200,10 @@ both show `1/1856` prefill plus `4/4` decode rows.
 
 - The serving default stays eager for mixed prefill, unchanged. No flag,
   patch, Dockerfile step or deployment file was added.
-- The only graph-captured target paths remain decode (draft) and
-  target-verify, both of which were already validated.
-- A future attempt would need a supported non-piecewise mixed prefill graph
-  backend upstream, or a model-wide static-activation buffer design that
-  keeps QSA metadata, PLE gather and Mamba checkpoint planning outside the
-  graph. Neither is a narrow change, so nothing follows from this record.
+- The only graph-captured paths observed in the control remain draft decode
+  and target verify, both already validated.
+- The startup guard rules out `full` with mixed chunking on the tested
+  image, not `breakable`. Any future whole-forward attempt would need to
+  establish backend compatibility on this stack and account for QSA
+  metadata, PLE gather and Mamba checkpoint planning. The isolated
+  projection result does not justify advancing to another stretch.
