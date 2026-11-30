@@ -35,6 +35,30 @@ ENV TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
 # assume wave64. (Matches upstream docker/rocm-gfx1151.Dockerfile.)
 ENV SGLANG_USE_AITER=0
 
+# --- bundled ROCProfiler SDK: unversioned HSA library name (opt-in profiling only) ---
+# The pinned base already ships ROCm 10.0.0 with the ROCProfiler SDK 1.3.5
+# (/opt/venv/bin/rocprofv3), but its core library directory exports only
+# libhsa-runtime64.so.1, while rocprofv3's tool library links the unversioned
+# name: wrap-launching an otherwise unchanged server failed to load it. Mirror
+# the base's existing libamdhip64.so -> libamdhip64.so.7 alias with one
+# relative symlink beside the canonical HSA library. Its sibling
+# rocm_sysdeps/ directory already satisfies the runtime's $ORIGIN lookup, so
+# no second copy, devel-path or loader configuration is involved. Kept in the
+# earliest layer (before the SGLang checkout and every patch step) so
+# patch-only rebuilds reuse it, and nothing on the default serving path loads
+# it: no preload, wrapper, entrypoint, PATH or environment change. See
+# docs/RUNNING_QWEN38.md, "Opt-in kernel profiling (bundled rocprofv3)".
+RUN core=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_core/lib \
+    && test -f "$core/libhsa-runtime64.so.1" \
+    && test -d "$core/rocm_sysdeps" \
+    && if [ -e "$core/libhsa-runtime64.so" ] || [ -L "$core/libhsa-runtime64.so" ]; then \
+         [ "$(readlink "$core/libhsa-runtime64.so")" = libhsa-runtime64.so.1 ] \
+           || { echo "refusing: $core/libhsa-runtime64.so exists with a different provider" >&2; exit 1; }; \
+       fi \
+    && ln -sfn libhsa-runtime64.so.1 "$core/libhsa-runtime64.so" \
+    && test "$(readlink "$core/libhsa-runtime64.so")" = libhsa-runtime64.so.1 \
+    && python3 -c 'import ctypes, os; d = "/opt/venv/lib/python3.12/site-packages/_rocm_sdk_core/lib"; a = os.path.join(d, "libhsa-runtime64.so"); t = a + ".1"; s, u = os.stat(a), os.stat(t); assert (s.st_dev, s.st_ino) == (u.st_dev, u.st_ino), "alias must resolve to the bundled core library"; [ctypes.CDLL(n) for n in ("libhsa-runtime64.so", "libhsa-runtime64.so.1")]; print("bundled HSA alias ok:", os.path.realpath(a))'
+
 WORKDIR /sgl-workspace
 
 ARG SGL_REPO=https://github.com/sgl-project/sglang.git

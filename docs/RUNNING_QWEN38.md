@@ -158,6 +158,62 @@ Everything else (GDN, QSA prefill attention and indexer projections, the
 HyperConnection layers other than the mix, fused sigmoid-mul, n-gram hashing)
 is pure Triton upstream and runs unmodified.
 
+### Opt-in kernel profiling (bundled rocprofv3)
+
+The image ships the base's ROCm 10.0.0 runtime with the ROCProfiler SDK
+1.3.5 (`/opt/venv/bin/rocprofv3`) unchanged; no profiler package is
+installed on top. The only packaging addition is one relative symlink,
+`_rocm_sdk_core/lib/libhsa-runtime64.so -> libhsa-runtime64.so.1`, beside
+the canonical core library. rocprofv3's tool library links the unversioned
+HSA name, which the base does not export; the link mirrors the base's
+existing `libamdhip64.so` alias, and the sibling `rocm_sysdeps/` already
+satisfies the runtime's `$ORIGIN` lookup. It is created in the first layer
+after the base (build step 2/146), before the SGLang checkout and every
+patch step, so a patch-only rebuild reuses it. It changes no loader
+configuration, entrypoint or default environment, and it adds no binary
+footprint (the layer is link metadata only).
+
+Profiling stays opt-in through the launcher's existing command prefix. With
+the variable unset (the default) ordinary serving starts no profiler and
+writes no trace:
+
+```bash
+SGLANG_DOCKER_ARGS="-v /var/tmp/qwen-prof:/work/prof" \
+SGLANG_COMMAND_PREFIX="rocprofv3 --kernel-trace --stats -f csv \
+    --output-directory /work/prof --" \
+    ./start-qwen38.sh
+```
+
+The prefix runs inside the container before `python3 -m
+sglang.launch_server`; bind-mount the output directory. To flush a trace,
+TERM the scheduler and detokenizer children inside the container (the
+entrypoint alone deadlocks the flush; see the ROCm 10 base note above).
+Do not add a wrapper, `LD_PRELOAD` or library-path change for normal
+serving.
+
+Release status: **packaged and qualified locally, not deployed**. The
+live/production image was not rebuilt and no service was restarted; the
+Dockerfile step is part of the normal image build, so the next separately
+approved rebuild carries it. The CPU gate is
+`tests/check_profiler_packaging.py`, run in the image with no GPU devices:
+both HSA names resolve to the one bundled core library in either load
+order, the tool's ELF closure resolves with no devel or system provider,
+`rocprofv3` reports SDK 1.3.5 / ROCm 10.0.0, and the base's devel SDK names
+are hardlinks of the same core files (one copy). Qualified 2026-11-30 with a
+matched ordinary-launch A/B on the fixed model: the same Dockerfile with and
+without this RUN (the candidate a full rebuild, since an inserted layer
+invalidates the tail; the control rebuilt `--no-cache`), with identical
+274-package `pip freeze` and patched source tree — the symlink is the only
+image difference. Candidate vs control: warm boot to the ready line 117.4 s
+vs 118.6 s; the 1,985-ID greedy fixture returned the native reference IDs
+(`d278073d…`) in both; three cold 8k/128-token runs gave a 15.85 vs 15.87
+decode tok/s median and 10.45 vs 10.38 s TTFT; peak and minimum-free VRAM
+were identical (93,944 / 4,360 MiB). Neither arm mapped
+`librocprofiler-sdk-tool`, ran `rocprofv3`, set a profiler variable or wrote
+a trace. Both mapped `librocprofiler-sdk.so.1` and its ROCTX library
+identically — that is the base's ROCm register/ROCTX integration, present
+in the pre-alias control too, not an active profiling session.
+
 ### Streaming heartbeats (patch 65)
 
 `SGLANG_PREFILL_HEARTBEAT=1` (the Qwen launcher default; `0` disables it)
@@ -2499,6 +2555,16 @@ loses the buffers. Bind-mount the output directory.
 - Prefill runs eager (upstream disables prefill graphs for this model).
 - First boot writes the 48 GiB PLE table; the `pinned` backend is not an
   option here (host RAM is the same pool).
+- **Observed 2026-11-30, intermittent:** with HiCache on, one of two
+  four-request concurrent 8k runs crashed the scheduler inside patch 71's
+  census: `SchedulerRequestCensus.snapshot()` iterates
+  `tree_cache.ongoing_prefetch` keys as RIDs, but the buffer-mode pipeline
+  keys that mapping by request objects, so `rids.sort()` raised
+  `TypeError: '<' not supported between instances of 'CacheRequestHandle'
+  and 'str'`. The scheduler exits and the in-flight requests fail; the same
+  concurrent workload completed on the other attempt, and all serial cases
+  passed. A minimal fix is to normalize the key
+  (`add_rid(getattr(rid, "rid", rid), QUEUED)`); it was not applied here.
 - Fixed, kept for the record: greedy decode was not repeatable. The same
   prompt at `temperature=0` gave different top-1 logprobs from the first
   decode token on (a handful of recurring values), and long completions
