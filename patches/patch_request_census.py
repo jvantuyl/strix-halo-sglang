@@ -290,8 +290,13 @@ class SchedulerRequestCensus:
         tree_cache = getattr(scheduler, "tree_cache", None)
         prefetch = getattr(tree_cache, "ongoing_prefetch", None)
         if isinstance(prefetch, Mapping):
-            for rid in prefetch:
-                add_rid(rid, QUEUED)
+            for key in prefetch:
+                # The buffer-mode pipeline keys this mapping by its
+                # ``CacheRequestHandle``; the hiradix cache and every other
+                # structure use the request-ID string.  Resolve the logical
+                # RID at ingestion so deduplication, precedence and sorting
+                # all see one identity.  The operational map is only read.
+                add_rid(getattr(key, "rid", key), QUEUED)
 
         # dLLM staging work is owned but not admitted.
         dllm_manager = getattr(scheduler, "dllm_manager", None)

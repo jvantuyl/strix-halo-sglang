@@ -94,6 +94,50 @@ with both counts, plus matching Prometheus lines in `format=prometheus`.
 Blocked children leave the blocked count at the same `_drop_req_state`
 removal that retires them; HTTP drain is never added to `num_live_reqs`.
 
+## Repair: cache-handle identity in `ongoing_prefetch` (2026-11-30)
+
+Real file HiCache under concurrent requests exposed a mixed-key failure.
+`mem_cache/buffer_mode/pipeline.py` keys `tree_cache.ongoing_prefetch` by
+`CacheRequestHandle` (a dataclass with `rid` and `attempt_id`) while the
+hiradix cache and the waiting queue use the request-ID string. The census
+consumed the raw keys, so a bucket could hold both a handle and a string and
+`rids.sort()` raised `TypeError: '<' not supported between instances of
+'CacheRequestHandle' and 'str'`.
+
+The census resolves the logical RID at ingestion:
+`add_rid(getattr(key, "rid", key), QUEUED)`. Deduplication, precedence and
+sorting now see one string identity; a handle whose RID is also in the
+waiting queue is counted once, a handle-only RID appears once, and
+string-only behavior is unchanged. `ongoing_prefetch` is only read: cache
+ownership, its handle-key mapping and the file namespace are untouched.
+
+The pre-fix failure is preserved in
+`handoffs/2026-11-30T18-44-16-907Z__qwen-opt-in-on-image-profiler__3c1a5588-2b02-4372-a018-19d83af4f00a.json`
+(one of two four-request concurrent 8k bursts) and in
+`/home/llm/scratch/profopt-20261130/control/server.log`: six
+`load snapshot publish failed: '<' not supported between instances of
+'CacheRequestHandle' and 'str'` warnings while the concurrent 8k client
+stopped at 44 of 128 tokens. The stats-reporting call sites in
+`metrics_reporter.py` call the same unguarded `snapshot()`, so a stats report
+landing in the mixed-key window can terminate the scheduler; the load
+snapshot publisher catches the error and warns instead.
+
+Replayed on the repaired candidate image under a private `--network none`
+container with the fixed model and the production flag set plus the file
+HiCache backend: four distinct 8,192-token prefixes were written cold, the
+device cache was flushed, and the same four were started together.
+`/v1/loads` queued peaked at 4; all four returned `cached_tokens=8128` with
+`cached_tokens_details.storage=8128` and the same output IDs as their serial
+runs, `sglang:storage_prefetch_hit_tokens_total` increased by 32,512 and
+`hicache_staging_leased_bytes` reached 18,743,296 B during the overlap. The
+server log had no `load snapshot publish failed`, `Scheduler hit an
+exception`, traceback or cache-handle TypeError; the batch lines carried
+`#queued-req: 3/2/1/0` with `#running-req: 1`, and the final census and
+`outward` counts were zero. Raw logs, client JSON, resource samples and the
+preserved pre-fix failure are under
+`/home/llm/scratch/census-prefetch-rid/` and in
+`library/request-census.md`.
+
 ## Boundaries
 
 Selection, capacity, cache, scheduler flags, model and serving settings are
@@ -111,7 +155,11 @@ on `running_batch`.
   grammar/cache waits, abort-blocked through cleanup, finishing retention,
   the partition identity, the log suffix, the tokenizer
   blocked → retired → HTTP-drain transition including a healthy peer, and the
-  outer response's once-only drain release.
+  outer response's once-only drain release. The cache-handle case mixes
+  string and `CacheRequestHandle` keys with an overlapping waiting-queue RID
+  and a handle-only RID, and asserts the exact sorted RID list, unique queued
+  and total counts and a string-only bucket; the pinned source's
+  `CacheRequestHandle(rid, attempt_id)` shape is checked too.
 * `tests/check_request_census_export.py` (in image, CPU, no GPU): drives the
   real `SchedulerMetricsCollector`/`/metrics` route with the held states,
   writes and reads a real `LoadSnapshot` through the SHM writer and queries

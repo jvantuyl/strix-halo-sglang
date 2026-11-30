@@ -119,6 +119,14 @@ class Req:
         return self.finished_reason is not None
 
 
+class CacheHandle:
+    """The real ``CacheRequestHandle`` shape (``rid`` + ``attempt_id``)."""
+
+    def __init__(self, rid, attempt_id=0):
+        self.rid = rid
+        self.attempt_id = attempt_id
+
+
 def batch(reqs, mode=EXTEND, decoding_reqs=None):
     reqs = list(reqs)
     return NS(
@@ -225,6 +233,41 @@ class CensusStateTest(unittest.TestCase):
         self.assertEqual(census.queued, 4)  # q1, q2, g1, x1; q1 deduplicated
         self.assertEqual(buckets(census)["queued"], {"q1", "q2", "g1", "x1"})
         self.assert_partition(census, {"p1", "q1", "q2", "g1", "x1"})
+
+    def test_handle_fixture_matches_pinned_handle(self):
+        # The fixture mirrors the real cache-handle key the buffer-mode
+        # pipeline stores in ``tree_cache.ongoing_prefetch``.
+        base = SRT / "mem_cache/base_prefix_cache.py"
+        self.assertTrue(base.is_file(), f"missing {base}")
+        cls = class_node(base, "CacheRequestHandle")
+        fields = {n.target.id for n in cls.body if isinstance(n, ast.AnnAssign)}
+        self.assertEqual(fields, {"rid", "attempt_id"})
+
+    def test_prefetch_handles_resolve_to_logical_rids(self):
+        # Real file HiCache mixes representations in ``ongoing_prefetch``:
+        # the hiradix cache and the waiting queue use request-ID strings while
+        # the buffer-mode pipeline uses ``CacheRequestHandle`` objects.  One
+        # logical request must appear once, and the queued partition must be
+        # a stable sorted RID list.
+        prefetch = {
+            "x1": object(),          # string-only key
+            CacheHandle("q1"): object(),  # overlaps the waiting queue
+            CacheHandle("h1"): object(),  # handle-only RID
+            "h1": object(),          # same logical RID via the string key
+        }
+        census = self.snapshot(
+            scheduler(
+                waiting_queue=[Req("q1"), Req("q2")],
+                tree_cache=NS(ongoing_prefetch=prefetch),
+            )
+        )
+        self.assertEqual(census.queued_rids, ("h1", "q1", "q2", "x1"))
+        self.assertEqual((census.queued, census.total), (4, 4))
+        self.assertEqual(
+            [type(rid) for rid in census.queued_rids], [str] * 4,
+            "a cache handle leaked into the census buckets",
+        )
+        self.assert_partition(census, {"h1", "q1", "q2", "x1"})
 
     def test_abort_stays_blocked_until_release(self):
         dying = Req("b1", to_finish=FINISH_ABORT("transport", 500))
