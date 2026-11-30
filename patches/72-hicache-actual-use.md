@@ -64,7 +64,8 @@ adopted FULL span; they are not inferred from a transfer.
 * `managers/schedule_batch.py`: `Req.cache_use_pending` and
   `Req.cache_use_committed`, cleared on retraction while uncommitted.
 * `observability/metrics_collector.py`: the four counters on the radix
-  collector's scheduler labels plus their methods.
+  collector's labels (`cache_type`, `tp_rank`, `pp_rank`, `dp_rank`) plus
+  their logical dimension and methods.
 
 ## Boundaries
 

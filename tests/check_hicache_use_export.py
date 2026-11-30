@@ -88,6 +88,7 @@ FULL = "sglang:hicache_used_full_tokens_total"
 MAMBA = "sglang:hicache_used_mamba_checkpoints_total"
 QSA = "sglang:hicache_used_qsa_pages_total"
 LABELS = {
+    "cache_type": "UnifiedRadixCache",
     "tp_rank": 0,
     "pp_rank": 0,
     "dp_rank": 0,

@@ -927,8 +927,8 @@ consumed at its first target prompt forward**, and from which tier. They are
 credited once per request, after that forward returns; a lookup, a staged
 fetch, an ACK, a transfer-only wait or a pre-forward abort credits nothing,
 and chunk continuations, retractions and later re-admits do not credit the
-same request again. The counters carry the radix collector's scheduler labels
-(`tp_rank`, `pp_rank`, `dp_rank`) plus their logical dimension:
+same request again. The counters carry the radix collector's labels
+(`cache_type`, `tp_rank`, `pp_rank`, `dp_rank`) plus their logical dimension:
 
 - `sglang:hicache_request_outcome_total{outcome}` with `outcome` =
   `disk`, `host`, `gpu` or `miss`. Exactly one outcome is added per request
