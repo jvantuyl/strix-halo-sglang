@@ -120,13 +120,17 @@ def scheduler_class():
         "List": list,
         "Optional": object,
         "Tuple": tuple,
-        "AbortReq": object,
+        "AbortReq": abort_req_class(IO_STRUCT),
         "get_parallel": lambda: NS(pp_size=1),
     }
     return exec_functions(
         SCHEDULER,
         "Scheduler",
-        {"abort_request", "collect_inflight_reqs"},
+        {
+            "abort_request",
+            "collect_inflight_reqs",
+            "process_pending_chunked_abort",
+        },
         ns,
         out_name="SchedulerAbort",
     )
@@ -293,6 +297,51 @@ class SchedulerAbortTest(unittest.TestCase):
         self.assertEqual(
             sorted(e.rid for e in s.echoes), ["job", "job-peer"]
         )
+
+    def deferred(self, abort_req, chunked_rid, admitted):
+        """Defer an abort on the chunked request, then retry after a move."""
+        chunked = Req(chunked_rid)
+        s = self.make([], [])
+        s.chunked_req = chunked
+        s.abort_request(abort_req)
+        self.assertIs(s._pending_chunked_abort_req, chunked)
+        # The chunk finishes and the request moves to the waiting queue; a new
+        # request may have been admitted between the abort and this retry.
+        s.chunked_req = None
+        s.waiting_queue.extend([chunked, *admitted])
+        s.process_pending_chunked_abort()
+        return s, chunked
+
+    def test_deferred_legacy_prefix_retry_uses_the_request_rid(self):
+        # Administrative AbortReq(rid="job") targets a prefix; the pin retried
+        # a deferred chunked prefill with AbortReq(rid=req.rid).  A newly
+        # admitted "job-b" must survive that retry.
+        s, chunked = self.deferred(self.AbortReq(rid="job"), "job-a", [Req("job-b")])
+        self.assertEqual([r.rid for r in s.waiting_queue], ["job-b"])
+        self.assertEqual([e.rid for e in s.echoes], ["job-a"])
+        self.assertIsNone(s._pending_chunked_abort_spec)
+
+    def test_deferred_abort_all_retry_does_not_sweep_a_new_peer(self):
+        # abort_all is administrative too: its deferred retry stays on the
+        # chunked request's own RID, as at the pin.
+        s, chunked = self.deferred(
+            self.AbortReq(rid="", abort_all=True), "job-a", [Req("job-b")]
+        )
+        self.assertEqual([r.rid for r in s.waiting_queue], ["job-b"])
+        self.assertEqual([e.rid for e in s.echoes], ["job-a"])
+
+    def test_deferred_exact_abort_stays_exact_after_the_chunk(self):
+        # The transport abort is replayed from its saved exact set; a peer
+        # that shares a prefix with the chunked request is never swept.
+        s, chunked = self.deferred(
+            self.AbortReq(rid="", exact_rids=["job-a"]),
+            "job-a",
+            [Req("job-a-peer"), Req("job-b")],
+        )
+        self.assertEqual(
+            [r.rid for r in s.waiting_queue], ["job-a-peer", "job-b"]
+        )
+        self.assertEqual([e.rid for e in s.echoes], ["job-a"])
 
 
 class OutwardStreamTest(unittest.TestCase):

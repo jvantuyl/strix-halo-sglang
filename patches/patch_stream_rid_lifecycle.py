@@ -27,9 +27,10 @@ This patch adds the exact seam the streaming transport needs:
 
 The scheduler keeps the pin's cleanup mechanics (waiting pop, grammar queue,
 chunked-prefill deferral, running-batch ``to_finish``) and only changes the
-predicate it matches with.  A deferred chunked abort reuses the original abort
-spec, so an exact transport abort stays exact while administrative prefix
-aborts behave as before.
+predicate it matches with.  A deferred chunked abort replays the saved abort
+spec only for an ``exact_rids`` transport abort; a legacy prefix or
+``abort_all`` request keeps the pin's ``AbortReq(rid=req.rid)`` retry, so a
+newly admitted peer is never swept by the original broad selector.
 
 Applies to both build profiles: the seam changes no selection, capacity,
 cache or serving setting, and without an exact-RID abort nothing changes.
@@ -128,9 +129,14 @@ def patch_scheduler() -> None:
         '''        if (chunked_req := self.chunked_req) is not None:
             if recv_req.matches(chunked_req.rid):
                 self._pending_chunked_abort_req = chunked_req
-                # Reissue the original spec later: an exact transport abort
-                # must stay exact even after the chunk finishes.
-                self._pending_chunked_abort_spec = recv_req
+                # Only an exact transport abort replays its target set after
+                # the chunk finishes.  A legacy prefix/abort-all request must
+                # keep the pin's req.rid retry below, so a request admitted in
+                # between cannot be swept by the original broad selector.
+                if recv_req.exact_rids is not None:
+                    self._pending_chunked_abort_spec = recv_req
+                else:
+                    self._pending_chunked_abort_spec = None
 ''',
         "chunked abort target",
     )
@@ -206,9 +212,9 @@ def patch_scheduler() -> None:
                 self._pending_chunked_abort_spec = None
                 return
             # The request moved to another scheduler queue after abort_request
-            # deferred it, so retry against its current location.  Reusing the
-            # original spec keeps an exact transport abort exact; a legacy
-            # prefix abort keeps its administrative match.
+            # deferred it, so retry against its current location.  An exact
+            # transport abort replays its saved RID set; a legacy prefix or
+            # abort-all request keeps the pin's req.rid retry.
             spec = self._pending_chunked_abort_spec or AbortReq(rid=req.rid)
             self._pending_chunked_abort_req = None
             self._pending_chunked_abort_spec = None

@@ -41,9 +41,12 @@ prefix-match everything under the old predicate).
 
 Every abort comparison in the scheduler, the grammar manager, the dLLM queue
 helper and the encoder waiting list now calls `matches(...)`. The deferred
-chunked-prefill path stores the original `AbortReq` and reissues it, so an
-exact transport abort stays exact after the chunk finishes while a prefix
-abort keeps its administrative match.
+chunked-prefill path replays the saved `AbortReq` only for an `exact_rids`
+transport abort, so an exact abort stays exact after the chunk finishes. A
+legacy prefix or `abort_all` request keeps the pin's
+`AbortReq(rid=req.rid)` retry: the broad administrative selector applied once,
+when the abort arrived, never again at retry time, so a request admitted
+between the deferral and the retry is not swept.
 
 ## Tokenizer seam
 
@@ -83,6 +86,11 @@ Python, no GPU) and covers:
   prefix-colliding peer and a healthy mixed peer stay queued/running, so the
   planner's next candidate set excludes the cancelled request and includes
   the peers.
+* the real deferred chunked-prefill retry (`process_pending_chunked_abort`)
+  after the target moves on: a legacy prefix abort and an `abort_all` retry
+  use the pin's `AbortReq(rid=req.rid)`, so a newly admitted prefix-matching
+  peer survives; an exact abort replays its saved RID set and leaves both the
+  prefix peer and a healthy peer alone.
 * the real `OutwardStream` and `_abort_rids_exact`: registration only at
   dispatch, one exact message, idempotence after repeated failure, a racing
   finish excluded, blocked until retirement, and retired through the ordinary
