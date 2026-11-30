@@ -94,12 +94,12 @@ was written to the retained evidence.
   post-request `Scheduler idle` line appeared then and a second by +98.7 s.
 - Host reserve: minimum `MemAvailable` 16.897 GiB against 10 GiB.
   VRAM: peak used 91.859 GiB, minimum free 4.141 GiB against 2 GiB.
-- Disk (`/var`): preflight 4,872,216,576 B free; measured minimum
-  4,689,256,448 B. That is 376 MiB above the unchanged 4 GiB reserve and
+- Disk (`/var`): preflight 4,872,212,480 B free; measured minimum
+  4,689,256,448 B. That is about 376 MiB above the unchanged 4 GiB reserve and
   179.5 MB above the 4.20 GiB stop guard, which never tripped. The pre-boot
-  working-budget check required 4.375 GiB (4 GiB reserve + 192 MiB store cap
-  + 128 MiB allowance); the run's minimum was 8 MB under that working target
-  but never approached the reserve.
+  working-budget check required 4,630,511,616 B (4.3125 GiB: 4 GiB reserve
+  + 192 MiB store cap + 128 MiB allowance). The run's minimum remained
+  58,744,832 B above that working budget.
 - Teardown: graceful `docker stop`, exit 0, container removed, `kfd_pids`
   empty, VRAM read back at 303,775,744 B used. The task-owned store and
   compile-cache copy were deleted after their counts were recorded.
