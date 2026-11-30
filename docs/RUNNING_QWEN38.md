@@ -2329,6 +2329,22 @@ state and state-aware capture/lookup, which is not a narrow opt-in repair.
 Full result, mismatch indices and raw evidence:
 [`bench/2026-11-30-adaptive-mtp-experiment.md`](../bench/2026-11-30-adaptive-mtp-experiment.md).
 
+### Mixed-block prefill graph capture (not qualified)
+
+The 2026-11-30 private experiment on the trial image measured a matched
+1,856-token pure prefill (2,336–2,361 ms per forward) and the same prefill
+with four one-token decoding requests in the batch (2,274–2,283 ms) on the
+fixed control. Both are single eager forwards: the scheduler logs
+`cuda graph: False` for each, and `ForwardMode.MIXED` is rewritten to EXTEND
+inside the eager runner. Capturing the whole prefill is not available without
+either the segmented `breakable` backend (startup asserts that mixed chunking
+requires it, and it runs attention metadata and the LM-head tail outside the
+captured body) or removing mixed chunking from the schedule. A fixed-width
+`o_proj` segment does capture and replay exactly, but it is 1.74 ms of the
+~2.28 s forward and its input copy makes it slower than eager. The eager
+default is unchanged. Evidence:
+[`bench/2026-11-30-mixed-block-graph-capture.md`](../bench/2026-11-30-mixed-block-graph-capture.md).
+
 ### Scheduling: prefill against decode
 
 On the deployed Q8 QSA stack, the

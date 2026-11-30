@@ -354,6 +354,7 @@ The image enables TunableOp (`PYTORCH_TUNABLEOP_ENABLED=1`) by default — first
 - **No aiter RMSNorm.** `rmsnorm_quant_kernels.cu` uses CDNA-only `v_pk_mul_f32` inline asm.
 - **CUDA graphs engage but the bottleneck is in-kernel.** Measured on the 35B: 23.1 tps with graphs vs 23.4 without — noise. Capture costs 8 s and 0.60 GB, so they are cheap, just not useful here.
 - **Adaptive MTP is not qualified.** The opt-in `--speculative-adaptive` path changes committed greedy IDs on this stack (the mode disables QSA MTP index sharing, which changes the draft chain and the verify batch shape). Fixed NEXTN 3/1/4 remains the qualified path; the no-go record is [`bench/2026-11-30-adaptive-mtp-experiment.md`](bench/2026-11-30-adaptive-mtp-experiment.md).
+- **Mixed-block prefill graphs are not qualified.** A matched `1 x 1856` pure prefill and a matched `1 x 1856 + 4 x 1` mixed prefill both run as eager model forwards. Full prefill capture aborts when mixed chunking is on (only the segmented breakable backend accepts that batch shape), and the one real capture that works, a 1.74 ms `o_proj` segment, is slower with its input copy than eager. Record: [`bench/2026-11-30-mixed-block-graph-capture.md`](bench/2026-11-30-mixed-block-graph-capture.md).
 
 ## Why this exists
 
