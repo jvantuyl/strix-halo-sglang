@@ -861,6 +861,11 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(2):
             choices = [x async for x in gen]
         self.assertEqual(sorted(x["index"] for x in choices), [0, 1])
+        # The hidden warmup child has no outward writer and must not leave a
+        # pending charge on the response's budget.
+        if hasattr(obj.outward_stream, "pending_chunks"):
+            self.assertEqual(obj.outward_stream.pending_chunks, 0)
+            self.assertEqual(obj.outward_stream.pending_bytes, 0)
 
     async def test_other_generation_adapters(self):
         self.require_json_wire()

@@ -570,6 +570,16 @@ def patch_tokenizer_manager() -> None:
 ''',
             "producer charge",
         ),
+        (
+            '''                tokenized_obj.stream = False
+                self._init_req_state(tmp_obj, outward_stream=outward_stream)''',
+            '''                tokenized_obj.stream = False
+                # The hidden n>1 warmup child has no outward writer, so its
+                # output never enters the response's pending budget.
+                tmp_obj.stream = False
+                self._init_req_state(tmp_obj, outward_stream=outward_stream)''',
+            "warmup stream flag",
+        ),
     )
 
     path = SRT / "managers/tokenizer_manager.py"

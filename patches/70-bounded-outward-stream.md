@@ -29,6 +29,9 @@ output budget and clocks:
   is therefore charged too, and one tokenizer output that produced several
   SSE frames is counted once per handoff, not per frame.
 * The default budget is 2048 pending chunks and 32 MiB of serialized output.
+  The hidden `n > 1` prefill warmup child is marked non-streaming on its
+  tokenizer-side copy, so it never enters the outward budget (its consumer
+  reads exactly one output and leaves the generator suspended).
   A third consecutive producer output past either bound does not enter the
   queue: it is released immediately, dropped unless it is the terminal
   output, and the stream is failed with `output_backlog`. The already queued
