@@ -81,10 +81,11 @@ anchor edit are trial-only.
   outcome, 12 FULL tokens (the fixture's page size 4 and 12 tokens), one disk
   Mamba checkpoint and 3 disk QSA pages with `co_restore=true`; staging alone,
   a second commit and a re-admission add nothing; a cancelled/pre-forward
-  aborted request credits nothing; four exclusive outcomes and a controlled
-  mixed GPU-FULL + disk-Mamba case (one disk outcome, zero disk FULL, one disk
-  Mamba, GPU FULL) are checked; the candidate admission/forward/retraction
-  seams are asserted in source.
+  aborted request credits nothing; a retracted then re-admitted request
+  credits only its surviving forward once; four exclusive outcomes and a
+  controlled mixed GPU-FULL + disk-Mamba case (one disk outcome, zero disk
+  FULL, one disk Mamba, GPU FULL) are checked; the candidate
+  admission/forward/retraction seams are asserted in source.
 * `tests/check_hicache_use_export.py` (in image, CPU, no GPU): instantiates
   the real `RadixCacheMetricsCollector`, drives the increment methods and
   scrapes the production `/metrics` route with private multiprocess state,
@@ -95,6 +96,37 @@ anchor edit are trial-only.
   GPU QSA pages (`co_restore=false`); the disk restore exactly one `disk`
   outcome with disk FULL tokens, one disk Mamba and disk QSA pages
   (`co_restore=true`). A missing series fails the run.
+
+## Live evidence (fixed Qwen candidate, private loopback container)
+
+Candidate `strix-halo-sglang:hicache-trial-dd1fa3103727-actual-use` (source
+`dd1fa31`), private `--network none` container, loopback `127.0.0.1:18038`,
+audited trial flags (fsched, NEXTN 3/1/4, context 262,144, 524,288 device KV
+tokens, cap 12, 60 BF16 Mamba slots, `buffer_only`/`file`/`write_through`,
+page 64, 512 MiB staging). The use columns are deltas of the four counters
+around one `/generate`; all arms also passed the existing ID parity and NEXTN
+checks.
+
+| arm | prompt | outcome delta | FULL tokens | Mamba checkpoints | QSA pages | parity |
+| --- | --- | --- | --- | --- | --- | --- |
+| cold A | 1,985 | `miss` 1 | 0 | 0 | 0 | output `d278073d…cdde` |
+| cold B | 1,985 | `miss` 1 | 0 | 0 | 0 | same `d278073d…cdde` |
+| device A | 1,985 | `gpu` 1 | `gpu` 1,984 | `gpu` 1 | `gpu:false` 31 | same `d278073d…cdde`, 10 verifies |
+| disk cold | 1,985 | `miss` 1 | 0 | 0 | 0 | same `d278073d…cdde` |
+| disk restore | 1,985 | `disk` 1 | `disk` 1,984 | `disk` 1 | `disk:true` 31 | same `d278073d…cdde`, 10 verifies |
+| 8k cold | 8,192 | `miss` 1 | 0 | 0 | 0 | output `d4fc6d96…5fca` |
+| 8k device | 8,192 | `gpu` 1 | `gpu` 8,128 | `gpu` 1 | `gpu:false` 127 | same `d4fc6d96…5fca`, 10 verifies |
+| 8k disk cold | 8,192 | `miss` 1 | 0 | 0 | 0 | same `d4fc6d96…5fca` |
+| 8k disk restore | 8,192 | `disk` 1 | `disk` 8,128 | `disk` 1 | `disk:true` 127 | same `d4fc6d96…5fca`, 10 verifies |
+
+The short disk store was 63 files, 87,080,976 B; the 8k disk store was 262
+files, 469,983,328 B with six physical Mamba files. The restored request
+still credited exactly one Mamba checkpoint, showing that the logical unit is
+one request-level recurrent state, not one file or transfer. The 8k arms
+ran an 8,192-token prompt through multiple 2,048-token chunks and still
+credited one outcome and one set of component units. `/flush_cache` left the
+file record unchanged (`files_before == files_after`), and both restored
+requests reported `storage: 1984/8128, host: 0, device: 0`.
 
 ## Limits of evidence
 

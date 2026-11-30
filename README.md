@@ -120,7 +120,12 @@ or replace the physical byte/transfer counters. See
 [reading actual-use counters](docs/RUNNING_QWEN38.md#hicache-trial-reading-actual-use-counters).
 The CPU regression is `tests/check_hicache_disk.py`; the private GPU-free
 image fixture `tests/check_hicache_use_export.py` drives the real collector
-and `/metrics` route.
+and `/metrics` route. On the fixed 1,985- and 8,192-ID fixtures, each cold arm
+added one `miss`, each device arm one `gpu` outcome (1,984/8,128 GPU FULL
+tokens, one GPU Mamba checkpoint, 31/127 GPU QSA pages with
+`co_restore=false`) and each disk restore one `disk` outcome (1,984/8,128 disk
+FULL tokens, one disk Mamba checkpoint, 31/127 disk QSA pages with
+`co_restore=true`), with the same 24 output IDs as the cold oracle.
 
 Verified on 2026-11-29 with exact 24-output-token parity against fresh cold
 runs at 1,984, 95,936 and 262,080 cached tokens restored from `storage` only,

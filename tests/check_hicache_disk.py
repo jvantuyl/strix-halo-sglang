@@ -2484,6 +2484,36 @@ def test_actual_use_cancel_before_forward() -> None:
         and collector.snapshot() == ({}, {}, {}, {}),
     )
 
+    retracted = _use_req()
+    actual_use.note_admission(
+        retracted,
+        device_full_tokens=0,
+        host_full_tokens=0,
+        storage_full_tokens=0,
+        mamba_source=None,
+        page_size=PAGE_SIZE,
+        qsa_present=True,
+    )
+    actual_use.discard_admission(retracted)
+    actual_use.note_admission(
+        retracted,
+        device_full_tokens=NUM_TOKENS,
+        host_full_tokens=0,
+        storage_full_tokens=0,
+        mamba_source="gpu",
+        page_size=PAGE_SIZE,
+        qsa_present=True,
+    )
+    actual_use.commit_admitted_use(retracted, collector)
+    check(
+        "a retracted then re-admitted request credits only its surviving forward once",
+        collector.outcomes == {"gpu": 1}
+        and collector.full == {"gpu": NUM_TOKENS}
+        and collector.mamba == {"gpu": 1}
+        and collector.qsa == {("gpu", "false"): NUM_PAGES},
+        f"{collector.snapshot()}",
+    )
+
 
 def test_actual_use_outcomes_and_mixed_sources() -> None:
     print("actual HiCache use: four exclusive outcomes and mixed components:")
