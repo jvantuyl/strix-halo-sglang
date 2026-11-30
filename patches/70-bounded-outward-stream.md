@@ -30,11 +30,15 @@ output budget and clocks:
   SSE frames is counted once per handoff, not per frame.
 * The default budget is 2048 pending chunks and 32 MiB of serialized output.
   The hidden `n > 1` prefill warmup child is marked non-streaming on its
-  tokenizer-side copy, so it never enters the outward budget (its consumer
-  reads exactly one output and leaves the generator suspended).
-  A third consecutive producer output past either bound does not enter the
-  queue: it is released immediately, dropped unless it is the terminal
-  output, and the stream is failed with `output_backlog`. The already queued
+  tokenizer-side copy, so it never enters the outward budget.
+  A producer output past either bound does not enter the queue: it is
+  released immediately and the stream is failed with `output_backlog`.
+  Accepted terminal output stays charged through its own send. An
+  over-budget terminal is the exception: the finished child has already been
+  retired, so no abort echo can deliver its failure and it is not sent as a
+  success. Instead the payload is dropped and replaced by the explicit error
+  terminal (`{"type": "abort", "status_code": 500}` in `meta_info`), which
+  every adapter formats as one terminal error frame. The already queued
   output is still delivered so the client can see the aborted request.
 * `BoundedStreamingResponse` subclasses Starlette's `StreamingResponse` and
   wraps only non-empty `http.response.body` sends in `asyncio.wait_for`.
@@ -51,7 +55,12 @@ output budget and clocks:
   the adapter sees a non-empty `text`/`output_ids` output
   (`OUTWARD_STREAM_FIRST_CONTENT_SECONDS`, default 1800 s). Setup frames and
   every heartbeat comment pass through without touching it. When it expires,
-  the response fails with `first_content_deadline`.
+  the response fails with `first_content_deadline`. The same deadline is
+  enforced inside the hidden `n > 1` warmup (`_stream_with_idle`), whether or
+  not idle comments are enabled; the warmup child is non-streaming, so its own
+  output never satisfies the clock. The pin raises `HTTPException` when a
+  non-streaming child receives a 500 abort; the wrapper turns that into the
+  outer response's explicit error terminal and stops before the fanout.
 * Heartbeat comments are gated by `note_heartbeat()`: at most
   `OUTWARD_STREAM_HEARTBEAT_MAX_COUNT` (512) and no comment at or after
   `OUTWARD_STREAM_HEARTBEAT_MAX_SECONDS` (1800 s) from stream open. The count
@@ -105,7 +114,37 @@ over exactly the live children.
 * a 0.2 s write deadline on an unfinished write (`OutwardStreamWriteTimeout`,
   exact abort, blocked then retired after the echo);
 * a 0.3 s first-content deadline under setup frames and heartbeats;
+* a non-finishing hidden `n > 1` warmup (with and without heartbeat comments)
+  whose first-content deadline expires, aborts exactly the warmup child and
+  ends the response with its explicit error terminal;
+* an accepted terminal whose charge is held until its send completes, and an
+  over-budget terminal that is replaced by the explicit error terminal with
+  no abort echo for the retired RID;
+* raw ASGI wire contracts for the completion, Anthropic, native `/generate`
+  and `/v1/responses` adapters (status, ordered content, requested usage and
+  the exactly-one route terminal);
 * heartbeat count and elapsed caps with the content clock kept separate.
 
 No selection, capacity, cache, scheduler, model or nonstreaming behavior
 changes. Administrative prefix aborts and `abort_all` are untouched.
+
+## Round-2 repair: terminal charge and warmup deadline
+
+Round-1 scrutiny confirmed two lifetime gaps at the pin:
+
+* The producer released an over-budget terminal's charge and still queued it.
+  The finished child had already been retired, so `stream.fail()` had no live
+  RID to abort and its echo never formed: the client could receive a
+  successful terminal outside the budget. The producer now replaces that
+  payload with the explicit error terminal; accepted terminals stay charged
+  until their send resumes.
+* The hidden `n > 1` warmup only used `_stream_with_idle` when idle
+  comments were enabled, and that wrapper enforced only the heartbeat caps.
+  It now always carries the outward first-content deadline when a stream
+  exists, and idle comments are a separate flag. The warmup child stays
+  non-streaming, so its own output does not satisfy the clock. When the pin
+  raises `HTTPException` for the non-streaming child's 500 abort, the wrapper
+  yields the outer response's explicit error terminal and the batch handler
+  returns before expanding the fanout; the wrapper is explicitly closed
+  rather than left suspended for the event-loop teardown (which segfaulted
+  the in-image fixture).

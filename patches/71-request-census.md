@@ -79,9 +79,12 @@ does not own:
   cleanup/ack. This is `blocked_rids()`, unchanged.
 * **HTTP-only drain**: children whose terminal frame has started being
   written and whose write has not completed. The response generator marks
-  the child when it yields its terminal `data`/abort frame and clears it in
-  its `finally` (after the ASGI send resumes). A retired request with only
-  this work left appears here and nowhere in scheduler occupancy.
+  the child when it yields its terminal `data`/abort frame; the outer
+  `BoundedStreamingResponse` clears it once, in its `finally`, after the
+  adapter's finish-reason, usage and `[DONE]` sends complete (or when the
+  response is torn down). A non-streaming result has no bounded wrapper, so
+  its generator clears its own entry in `finally`. A retired request with
+  only this work left appears here and nowhere in scheduler occupancy.
 
 `TokenizerManager.outward_request_counts()` sums these over live outward
 responses (a weak set, so a finished response leaves nothing behind) and
@@ -106,8 +109,9 @@ on `running_batch`.
 * `tests/check_request_census.py` (host Python, both profiles): held
   `1/1/0` prefill-only and `5/1/4` mixed states, duplicate appearances,
   grammar/cache waits, abort-blocked through cleanup, finishing retention,
-  the partition identity, the log suffix, and the tokenizer
-  blocked → retired → HTTP-drain transition including a healthy peer.
+  the partition identity, the log suffix, the tokenizer
+  blocked → retired → HTTP-drain transition including a healthy peer, and the
+  outer response's once-only drain release.
 * `tests/check_request_census_export.py` (in image, CPU, no GPU): drives the
   real `SchedulerMetricsCollector`/`/metrics` route with the held states,
   writes and reads a real `LoadSnapshot` through the SHM writer and queries
@@ -140,4 +144,18 @@ outward write deadline is 20 s so a reset stream ends.
   `completion_tokens=29` (`reasoning_tokens=26`); decode lines still report
   token counts, throughput and acceptance.
 * `tests/check_prefill_heartbeat.py`: the patch-69/70 cases continue to run;
-  the census does not change their framing.
+  the census does not change their framing. The patch-71 cases hold the chat
+  adapter's usage chunk and its final `[DONE]` send unfinished and observe
+  `http_drain=1` through both, then one zero update after completion, and one
+  zero update when a response is torn down mid-send.
+
+## Round-2 repair: drain ownership
+
+Round-1 scrutiny confirmed that the streaming generator cleared its drain
+entry in `finally`, i.e. when the adapter asked for the next item, before the
+adapter's finish-reason, usage and `[DONE]` writes completed. The entry now
+follows the outer response: `note_http_drain_started` is unchanged, the
+tokenizer generator clears only non-streaming results, and
+`BoundedStreamingResponse.__call__` calls the stream's idempotent
+`finish_http_drain()` in `finally`. The host census case checks the once-only
+release; the in-image case holds the real usage and `[DONE]` sends.

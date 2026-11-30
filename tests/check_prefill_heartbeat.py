@@ -1750,10 +1750,8 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(c.startswith(": ") for c in comments))
             else:
                 self.assertEqual(seen, [terminal])
-            print("WARMUP_TERMINAL", heartbeat, flush=True)
             with self.assertRaises(StopAsyncIteration):
                 await anext(gen)
-            print("WARMUP_EXHAUSTED", heartbeat, flush=True)
 
         self.start_patch(patch.object(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS", 0.05))
         await run_warmup(False, "warmup-quiet")
@@ -1944,7 +1942,8 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         usage = completed["response"]["usage"]
         self.assertEqual(usage["input_tokens"], 19)
         self.assertGreaterEqual(usage["output_tokens"], 1)
-        self.assertNotIn(b'"error"', body)
+        self.assertNotIn("response.failed", names)
+        self.assertNotIn(b'"status":"failed"', body)
 
 
 if __name__ == "__main__":
