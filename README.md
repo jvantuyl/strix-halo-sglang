@@ -353,6 +353,7 @@ The image enables TunableOp (`PYTORCH_TUNABLEOP_ENABLED=1`) by default — first
 - **No aiter Flash Attention on gfx1151.** aiter's MHA kernels use Composable Kernel templates that assume wave64; gfx1151 is wave32. Falls back to Triton attention (slower).
 - **No aiter RMSNorm.** `rmsnorm_quant_kernels.cu` uses CDNA-only `v_pk_mul_f32` inline asm.
 - **CUDA graphs engage but the bottleneck is in-kernel.** Measured on the 35B: 23.1 tps with graphs vs 23.4 without — noise. Capture costs 8 s and 0.60 GB, so they are cheap, just not useful here.
+- **Adaptive MTP is not qualified.** The opt-in `--speculative-adaptive` path changes committed greedy IDs on this stack (the mode disables QSA MTP index sharing, which changes the draft chain and the verify batch shape). Fixed NEXTN 3/1/4 remains the qualified path; the no-go record is [`bench/2026-11-30-adaptive-mtp-experiment.md`](bench/2026-11-30-adaptive-mtp-experiment.md).
 
 ## Why this exists
 

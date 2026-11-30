@@ -2312,6 +2312,23 @@ prompt 128 tokens 3/3, 14k-token prompt 64 tokens 3/3. Before the two
 patches the 96-token probe differed 3/3 (same tokens, logprobs from
 position 6–7, a token flip at 79 in one run, `spec_verify_ct` 40–42).
 
+### Adaptive MTP (opt-in, not qualified)
+
+`--speculative-adaptive` with a per-width candidate menu is **not qualified
+for serving** and must not replace the fixed 3/1/4 flags. The 2026-11-30
+private A/B on the trial image found real depth changes (3→2→3, real
+draft/verify work and a storage-only HiCache round trip in both arms) but
+committed greedy output IDs diverged from the fixed control on almost every
+request, including a fixed-depth menu that never switched. The cause is the
+mode's unconditional disable of QSA MTP index sharing: with sharing disabled
+the draft recomputes its top-k selection, and the changed draft chain changes
+the verify batch shape and, through it, the QSA rounding that decides a rare
+greedy token. Forcing sharing back on at fixed depth restored the control
+IDs exactly. Re-enabling it for a switching menu needs per-depth shared-index
+state and state-aware capture/lookup, which is not a narrow opt-in repair.
+Full result, mismatch indices and raw evidence:
+[`bench/2026-11-30-adaptive-mtp-experiment.md`](../bench/2026-11-30-adaptive-mtp-experiment.md).
+
 ### Scheduling: prefill against decode
 
 On the deployed Q8 QSA stack, the
