@@ -615,3 +615,11 @@ RUN python3 /tmp/patch_hicache_disk.py && rm /tmp/patch_hicache_disk.py
 # --- patch 67: budgeted page-aligned write/restore windows (trial profile only) ---
 COPY patches/patch_hicache_stream.py /tmp/patch_hicache_stream.py
 RUN python3 /tmp/patch_hicache_stream.py && rm /tmp/patch_hicache_stream.py
+
+# --- patch 68: unfinished Mamba insert skips optional publication at slot pressure ---
+# The pin asserts "Can not alloc mamba cache" when admission has already
+# consumed every reclaimable BF16 checkpoint slot (retry-8 width 12). The
+# chunk insert is optional; keep the request's state and return 0 instead.
+# Applies to both profiles: with a replacement available nothing changes.
+COPY patches/patch_mamba_slot_pressure.py /tmp/patch_mamba_slot_pressure.py
+RUN python3 /tmp/patch_mamba_slot_pressure.py && rm /tmp/patch_mamba_slot_pressure.py

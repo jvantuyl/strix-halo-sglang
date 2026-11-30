@@ -146,6 +146,7 @@ part of the rollback.
 | [65](../patches/65-prefill-heartbeat.md) | Opt-in JSON SSE heartbeats: `open` after validation and dispatch, scheduler-confirmed `queued`/`waiting`/`prefilling`, actual `tokens_remaining` per completed prefill block, and a 15-second per-response idle floor | **Staged, not deployed.** The JSON protocol is in the inactive combined candidate `sha256:62b2a13b…` (source `158087e`); production still runs the earlier patch-65 image with text comments (`: stream open`, `: prefilling, N tokens remaining`). Every staged heartbeat is one compact JSON object on a `: ` comment; `data:`, usage and `[DONE]` framing are unchanged. The 15-case CPU suite covers raw chat JSON, routed Pickle ZMQ, queue/admission, fanout, gates, repeated idle/reset, post-open error/abort, and a real socket disconnect. The reported cold 60k+ incident is unconfirmed and its real-model probe is deferred. `0` disables all comments. |
 | [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp, terminal split at the restorable page, recurrent checkpoint published only at its capture depth) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (155 checks). |
 | [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (pinned backing resolved and reserved before the first pin, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation`, `page_contiguous_segments`/`batch_get_segments`/`plan_buffer_backing` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a window that cannot start because every staging slot is busy defers instead of failing the group (queue head, source pin and beliefs kept, retried next tick), a window deferred *at its predecessor's storage ack* is resumed by the same flush gate (it used to strand the group, truncating the node's stored span and pinning `is_idle` false), only one window per group is in flight, and a second intent for a node whose chain already runs is dropped rather than writing the span twice; a multi-window restore fetches, loads and frees one page-aligned window at a time, kicks the cache controller's load queue after each window, and publishes/credits only at the final copy. Rounded backing for every pool is resolved from the device pools and reserved before the first host pool pins, so an over-budget stack is refused with nothing allocated; registration then verifies the actual pinned bytes. File pages are read/written through the hosts' contiguous page runs or one bounded pageable scratch page, so no pinned dummy pages remain outside the ledger, and a segmented page write completes every short positive `write` count before its rename (zero progress, an invalid count or an I/O error fails that page, removing only its temp file and reservation). A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero; an abort while a window's H2D is still copied settles the request but holds the copy-owned host source, device destination and lease until the late fill ack, which drains them exactly once and never launches, stages, publishes or credits the aborted restore. Readback: `sglang:hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (236 checks). File-LRU eviction telemetry counts only a committed managed page whose unlink really succeeded (startup trim included; failed unlink, already-missing victim, explicit `clear()` and temporary/pending cleanup excluded) and publishes paired cumulative `sglang:hicache_file_evicted_{files,bytes}_total` counters on the existing storage labels, with no double-counting across repeated polls, continuation across backend replacement and no persistent state. `tests/check_hicache_eviction_metrics.py` (39 checks) drives real capped-file turnover and the real `/metrics` route; `tests/check_hicache_eviction_export.py` is the matching private CPU-only staged-image fixture. |
+| [68](../patches/68-mamba-slot-pressure.md) | Unfinished Mamba checkpoint inserts skip optional publication when no replacement tracking slot can be reclaimed (non-asserting `_try_alloc_mamba_slot`; `return 0`; the request keeps its state and tracking slots, nothing is donated or freed, and no prefix is published without its recurrent state) | Both profiles. The only behaviour change is where the pin aborted the scheduler with `Can not alloc mamba cache` (retry-8 width 12: twelve concurrent 32,000-token requests at cap 12 and 60 BF16 Mamba slots, after the warm seed). The request cap, pool size, scheduler and model settings are unchanged; the int8 checkpoint pool keeps its own allocator and assertion. `tests/check_mamba_slot_pressure.py` drives the real publication, donation and release methods at the audited 60-slot occupancy (32 checks in the trial replay, 28 in production; the trial-only depth check needs patch 66). |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
 | [configs/moe](../configs/moe/) | Tuned fused-MoE Triton tiles for `E=512,N=320,int4_w4a16`, mounted at `/moe-configs` by the launchers | Upstream has no `Radeon_8060S_Graphics` configs; the generic tile is 2.2× slower at decode. See MoE tile tuning below |
 
@@ -674,10 +675,12 @@ repeats the request. The repeat must report
 `storage:1984, host:0, device:0` with the same 24 IDs and positive
 `spec_verify_ct`, and a second drain must return the host pool to 0 with no
 unfulfilled prefetch tokens. The trial lifecycle CPU gate is
-`TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk`; its
-trial replay runs three focused files, `tests/check_hicache_disk.py` (patch
-66), `tests/check_hicache_stream.py` (patch 67) and
-`tests/check_hicache_eviction_metrics.py` (patch 67 eviction telemetry).
+`TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk`; it
+replays both profiles and its trial arm runs three focused files,
+`tests/check_hicache_disk.py` (patch 66), `tests/check_hicache_stream.py`
+(patch 67) and `tests/check_hicache_eviction_metrics.py` (patch 67 eviction
+telemetry). `tests/check_mamba_slot_pressure.py` (patch 68) runs in both
+replays before the trial-only gate.
 
 Spans larger than the buffer arena stream instead of dropping: a write intent
 is split into page-aligned batches with one D2H, storage write and staging
@@ -727,6 +730,56 @@ Measured on 2026-11-29 (private trial, full 524,288-token device pool): store
 5.0 s of drain, `backuped_tokens_total` 1,984, host staging back to 0, then
 `/flush_cache` in 0.9 s with all 63 files intact and a storage-only repeat
 in 1.6 s (`storage:1984`, host/device 0, same IDs, 10 verifications).
+
+### Width-12 Mamba slot pressure (patch 68)
+
+The retry-8 width-12 reference on the pre-fix candidate died after the seed
+with `AssertionError: Can not alloc mamba cache` inside
+`cache_unfinished_req -> prepare_for_caching_req -> _alloc_mamba_slot`. At
+twelve admitted 32,000-token requests the 60 BF16 Mamba slots were fully
+held (12 x state slot and two tracking slots, plus the tree's donated
+checkpoints), `evict_for_alloc` had no eligible victim, and the optional
+chunk insert asserted instead of falling back. Patch 68 keeps the request's
+state and skips only that chunk's publication (`return 0`); see
+[patches/68-mamba-slot-pressure.md](../patches/68-mamba-slot-pressure.md).
+
+Reproduce it on a private trial server with the audited settings (the
+existing trial launch: `fsched`, chunk 2048, mixed chunks, interval 0, real
+NEXTN 3/1/4, context 262,144, `max_running_requests=12`,
+`max-mamba-cache-size 60 --mamba-ssm-dtype bfloat16`, buffer-only file
+HiCache, loopback 18038, no published port):
+
+```sh
+# inside the private trial container, or with the container's URL
+python3 tests/live_mamba_slot_pressure.py \
+    --out width12.jsonl --evidence width12.json
+```
+
+The harness reads `/server_info` and refuses effective settings that differ
+from the audited ones. It replays the retained order (width 4, width 1,
+width 12) with the retained salt key by default. Each width runs the
+31,937-token seed (`exact(32000)[:31937]`, one token) and then its warm
+32,000-token requests (128 greedy completions each, 63-token tails seeded
+`430 + i`). It requires each seed cold, each request `cached == 31,936`,
+`prompt == 32,000`, `completion == 128` and positive actual draft
+`verify`/`correct`/`proposed` totals. After each width it waits until no
+request is running or queued, no staging scratch is reserved, and neither the
+metrics nor the file store are still moving. The host prefix cache and the
+pinned staging pages stay populated at idle by design, so they only have to
+stop changing rather than reach zero. It then calls `/flush_cache` and
+requires the scheduler to stay idle with no scratch reservation, the store to
+stop changing and every leased byte to be accounted for by the host tokens
+that stay resident (this pin's flush empties the radix tree but leaves the
+host tier populated: 13,312 leased bytes per resident token, measured), then
+replays the same twelve-request shape once more from the emptied device pools
+with a fresh salt, which a leaked Mamba slot would break. The retained seed prompt SHA-256 is
+`71b8bfab…` and request-0's is `c443e407…`; the JSONL rows carry the raw
+values so a different salt key can still be compared structurally.
+
+A width that fails to return, a dead scheduler, a non-cold seed or a missing
+cache tier fails the run; the harness does not retry. Keep the private
+server's store on scratch and remove only the owned container after the run
+(graceful stop, then remove); this replay changes no production state.
 
 ### HiCache trial: reading file eviction counters
 
