@@ -30,11 +30,9 @@ class Profile(unittest.TestCase):
         self.assertEqual(device_modes(dict(r,frames=[frames[0],frames[2]]))["decode"]["committed_tokens"],2)
         with self.assertRaises(AssertionError): classify(frame(9,0,2,0))
 
-    def test_native_counts_and_off_arm(self):
+    def stream_fixture(self, comments):
         ids=exact(2049)
-        data=(b': {"type":"heartbeat","state":"open"}\n\n'
-              b': {"type":"heartbeat","state":"prefilling","tokens_remaining":1}\n\n'
-              b': {"type":"heartbeat","state":"prefilling","tokens_remaining":0}\n\n')
+        data=comments
         for i in (1,2):
             d=dict(output_ids=[9]*i,meta_info=dict(completion_tokens=i,prompt_tokens=len(ids),
                     cached_tokens=1984,finish_reason=dict(type="length")))
@@ -42,11 +40,45 @@ class Profile(unittest.TestCase):
         def run(payload):
             with patch("urllib.request.urlopen",return_value=io.BytesIO(payload)):
                 return measure(NS(base="http://127.0.0.1:1234"),ids_body(ids,2,"hit"),time.monotonic())
-        row=run(data+b"data: [DONE]\n\n")
+        return run, data+b"data: [DONE]\n\n", data
+
+    def test_native_counts_and_off_arm(self):
+        run, complete, data=self.stream_fixture(
+            b': {"type":"heartbeat","state":"open"}\n\n'
+            b': {"type":"heartbeat","state":"prefilling","tokens_remaining":1}\n\n'
+            b': {"type":"heartbeat","state":"prefilling","tokens_remaining":0}\n\n')
+        row=run(complete)
         self.assertEqual([x[1] for x in row["blocks"]],[1,0])
         self.assertEqual((row["completion"],row["cached"],row["verify"]),(2,1984,None))
         self.assertEqual(len(row["deliveries"]),2)
         with self.assertRaises(AssertionError):run(data)
+
+    def test_legacy_heartbeat_comments(self):
+        # Still-live and rollback images emit patch 65's original plain text.
+        run, complete, _=self.stream_fixture(
+            b": stream open\n\n"
+            b": prefilling, 1 tokens remaining\n\n"
+            b": prefilling, 0 tokens remaining\n\n")
+        row=run(complete)
+        self.assertEqual([x[1] for x in row["blocks"]],[1,0])
+        self.assertIsNotNone(row["open_s"])
+        self.assertEqual((row["completion"],row["cached"]),(2,1984))
+
+    def test_heartbeat_comments_ignore_unrelated_and_malformed(self):
+        # Idle, unrelated, malformed and unknown JSON comments add no blocks,
+        # while both known formats on the same stream stay in order.
+        run, complete, _=self.stream_fixture(
+            b": keep-alive\n\n"
+            b": stream open\n\n"
+            b': {"type":"heartbeat","state":"waiting"}\n\n'
+            b': {"type":"heartbeat","state":"queued","earlier_queue_entries":3}\n\n'
+            b": prefilling, nope tokens remaining\n\n"
+            b": {not json}\n\n"
+            b': {"type":"heartbeat","state":"prefilling","tokens_remaining":1}\n\n'
+            b": prefilling, 0 tokens remaining\n\n")
+        row=run(complete)
+        self.assertEqual([x[1] for x in row["blocks"]],[1,0])
+        self.assertIsNotNone(row["open_s"])
 
     def test_matched_three_passes(self):
         q=dict(prompt_sha="fixture",prompt=7,cached=0,output_sha="fixed",completion=4,

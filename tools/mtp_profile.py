@@ -69,6 +69,38 @@ def chat_body(text, budget, salt, model):
             "stream_options":{"include_usage":True}, "return_spec_tokens_details":True}
 
 
+LEGACY_PREFILL = re.compile(rb": prefilling, (\d+) tokens remaining")
+
+
+def heartbeat(line):
+    """Parse one patch 65 SSE comment into ``(state, tokens_remaining)``.
+
+    Current images send one compact JSON object after the colon. Still-live
+    and rollback images send the original plain `stream open` / `prefilling`
+    text. Unrelated, idle and malformed comments yield None.
+    """
+    if line.startswith(b": {"):
+        try:
+            event = json.loads(line[2:])
+        except ValueError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        state = event.get("state")
+        if state == "open":
+            return "open", None
+        remaining = event.get("tokens_remaining")
+        if state == "prefilling" and isinstance(remaining, int) and not isinstance(remaining, bool):
+            return state, remaining
+        return None
+    if line == b": stream open":
+        return "open", None
+    match = LEGACY_PREFILL.fullmatch(line)
+    if match:
+        return "prefilling", int(match.group(1))
+    return None
+
+
 def measure(srv, body, epoch, first_event=None):
     native = "input_ids" in body
     budget = body["sampling_params"]["max_new_tokens"] if native else body["max_tokens"]
@@ -83,13 +115,13 @@ def measure(srv, body, epoch, first_event=None):
         for raw in response:
             line = raw.strip()
             now = time.monotonic()
-            if line.startswith(b": {"):
-                heartbeat = json.loads(line[2:])
-                state = heartbeat.get("state")
+            event = heartbeat(line)
+            if event is not None:
+                state, remaining = event
                 if state == "open":
                     opened = now-start
-                elif state == "prefilling" and "tokens_remaining" in heartbeat:
-                    comments.append([now-start, heartbeat["tokens_remaining"]])
+                else:
+                    comments.append([now-start, remaining])
             elif line == b"data: [DONE]":
                 done = True
             elif line.startswith(b"data: "):
