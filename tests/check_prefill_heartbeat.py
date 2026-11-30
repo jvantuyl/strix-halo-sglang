@@ -39,6 +39,15 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import SchedulerBatchResultProcessor
 from sglang.srt.managers.scheduler_components.output_sender import SenderWrapper
 
+try:  # patch 70 only
+    from sglang.srt.entrypoints.outward_stream import (
+        OUTWARD_STREAM_SCOPE_KEY,
+        OutwardStreamWriteTimeout,
+    )
+except ImportError:  # the baseline image keeps the unchanged streaming path
+    OUTWARD_STREAM_SCOPE_KEY = "sglang.outward_stream"
+    OutwardStreamWriteTimeout = None
+
 
 def comment(state, **fields):
     body = {"type": "heartbeat", "state": state}
@@ -104,6 +113,52 @@ class SSEReader:
     async def close(self):
         self._task.cancel()
         await asyncio.gather(self._task, return_exceptions=True)
+
+
+class ControlledASGI:
+    """ASGI receive/send pair that can hold one response body write unfinished.
+
+    No uvicorn socket is involved: the test controls exactly when the body
+    write returns, so the producer-side charge and the write deadline can be
+    observed while the write is still in flight.
+    """
+
+    def __init__(self, marker=None, block=True):
+        self.marker = marker
+        self.block = block
+        self.sent = []
+        self.blocked = asyncio.Event()
+        self.release = asyncio.Event()
+        self.disconnect = asyncio.Event()
+        self.blocked_at = None
+        self.released_at = None
+
+    async def send(self, message):
+        body = message.get("body") or b""
+        if (
+            self.block
+            and not self.blocked.is_set()
+            and message.get("type") == "http.response.body"
+            and body
+            and (self.marker is None or self.marker in body)
+        ):
+            self.blocked_at = time.monotonic()
+            self.blocked.set()
+            await self.release.wait()
+            self.released_at = time.monotonic()
+        self.sent.append(message)
+
+    async def receive(self):
+        await self.disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    @property
+    def body(self):
+        return b"".join(
+            message.get("body") or b""
+            for message in self.sent
+            if message.get("type") == "http.response.body"
+        )
 
 
 def wire_mode():
@@ -388,6 +443,13 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         """Deliver one real terminal decode batch over the scheduler IPC socket."""
         io.sock_send(self.push, batch_str(
             rid, text, output_ids, finish_reason or {"type": "stop"}))
+        msg = io.sock_recv(self.pull)
+        self.assertIsInstance(msg, io.BatchStrOutput)
+        await self.manager._handle_batch_output(msg)
+
+    async def scheduler_delta(self, rid, text, output_ids=(11,)):
+        """Deliver one real intermediate decode batch over the scheduler IPC."""
+        io.sock_send(self.push, batch_str(rid, text, list(output_ids), None))
         msg = io.sock_recv(self.pull)
         self.assertIsInstance(msg, io.BatchStrOutput)
         await self.manager._handle_batch_output(msg)
@@ -1168,6 +1230,304 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertIn("child-never", m.rid_to_state)
         self.assertEqual(stream.abort(), [])
         self.assertFalse(self.frontend_pull.poll(50))
+
+
+    def require_bounded(self):
+        if not (
+            hasattr(tm, "OUTWARD_STREAM_MAX_PENDING_CHUNKS")
+            and hasattr(tm, "OutwardStream")
+        ):
+            self.skipTest("bounded outward stream only")
+
+    async def chat_response(self, rid, block=True, marker=b"hello"):
+        """Build one real chat streaming response with controlled ASGI writes."""
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "client": ("127.0.0.1", 1),
+            "server": ("127.0.0.1", 80),
+        }
+        asgi = ControlledASGI(marker=marker, block=block)
+        raw = Request(scope, asgi.receive)
+        response = await self.chat._handle_streaming_request(
+            self.obj(rid), self.req, raw)
+        self.assertTrue(hasattr(response, "body_iterator"), response)
+        stream = scope.get(
+            getattr(tm, "OUTWARD_STREAM_SCOPE_KEY", OUTWARD_STREAM_SCOPE_KEY))
+        self.assertIsNotNone(
+            stream, "the response scope did not receive the stream budget")
+        task = asyncio.create_task(response(scope, asgi.receive, asgi.send))
+        self.addAsyncCleanup(self._close_asgi, asgi, task)
+        return asgi, stream, task, rid
+
+    async def _close_asgi(self, asgi, task):
+        asgi.release.set()
+        asgi.disconnect.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    def failure_echo(self, stream):
+        return {
+            "type": "abort",
+            "status_code": HTTPStatus.INTERNAL_SERVER_ERROR,
+            "message": stream.failure_message,
+        }
+
+    async def test_pending_send_bounds_and_healthy_peer(self):
+        """Charges cover the unfinished send; a healthy peer completes."""
+        self.require_bounded()
+        self.routed_setup()
+
+        blocked, stream, task, rid = await self.chat_response("stream-blocked")
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+        peer, peer_stream, peer_task, peer_rid = await self.chat_response(
+            "stream-peer", block=False)
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+
+        # Hold the first model-content write of the affected stream unfinished.
+        await self.scheduler_delta(rid, "hello", [11])
+        await asyncio.wait_for(blocked.blocked.wait(), 3)
+        # The item was drained from out_list and yielded to the ASGI layer, but
+        # its charge is still held because the write has not completed.
+        self.assertEqual(stream.pending_chunks, 1)
+        in_flight_bytes = stream.pending_bytes
+        self.assertGreater(in_flight_bytes, len(b"hello"))
+
+        # With the queue empty except that write, a one-item budget already
+        # rejects the next producer output: the in-flight write is counted.
+        stream.max_pending_chunks = 1
+        await self.scheduler_delta(rid, "more", [12])
+        self.assertEqual(stream.failure, "output_backlog")
+        self.assertEqual(stream.pending_chunks, 1)
+        abort = self.recv_frontend()
+        self.assertIsInstance(abort, io.AbortReq)
+        self.assertEqual(abort.rid, "")
+        self.assertEqual(abort.exact_rids, [rid])
+
+        # The shared receiver keeps delivering the healthy peer, in order,
+        # while the failed writer is still blocked in its ASGI send.
+        self.assertFalse(blocked.release.is_set())
+        await self.scheduler_delta(peer_rid, "alpha", [21])
+        await self.scheduler_delta(peer_rid, "beta", [22])
+        await self.scheduler_result(peer_rid, "omega", [23], {"type": "stop"})
+        await asyncio.wait_for(peer_task, 8)
+        self.assertFalse(
+            blocked.release.is_set(),
+            "the healthy peer waited for the blocked writer",
+        )
+        body = peer.body
+        data = [json.loads(x[6:]) for x in body.split(b"\n\n")
+                if x.startswith(b"data: {")]
+        self.assertEqual(
+            "".join(c["delta"].get("content") or "" for d in data
+                    for c in d["choices"]),
+            "alpha" + "beta" + "omega",
+        )
+        self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+        self.assertIsNone(peer_stream.failure)
+
+        # The exact abort echo is the affected stream's explicit terminal
+        # error; only then is the RID retired.
+        self.scheduler_abort(rid, self.failure_echo(stream))
+        self.assertNotIn(rid, self.manager.rid_to_state)
+        blocked.release.set()
+        await asyncio.wait_for(task, 8)
+        body = blocked.body
+        self.assertIn(b'"error"', body)
+        self.assertIn(stream.failure_message.encode(), body)
+        self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+        self.assertEqual(stream.pending_chunks, 0)
+        self.assertEqual(stream.retired_rids, [rid])
+
+    async def test_pending_byte_limit_counts_in_flight_send(self):
+        """The byte bound alone can reject, covering the unfinished write."""
+        self.require_bounded()
+        self.routed_setup()
+        asgi, stream, task, rid = await self.chat_response("byte-blocked")
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+
+        await self.scheduler_delta(rid, "hello", [11])
+        await asyncio.wait_for(asgi.blocked.wait(), 3)
+        in_flight_bytes = stream.pending_bytes
+        self.assertGreater(in_flight_bytes, 0)
+
+        # Exactly the in-flight bytes fit, so the next output overflows even
+        # though it is the first queued item.
+        stream.max_pending_bytes = in_flight_bytes
+        await self.scheduler_delta(rid, "more", [12])
+        self.assertEqual(stream.failure, "output_backlog")
+        self.assertEqual(stream.pending_bytes, in_flight_bytes)
+        abort = self.recv_frontend()
+        self.assertEqual(abort.exact_rids, [rid])
+
+        self.scheduler_abort(rid, self.failure_echo(stream))
+        asgi.release.set()
+        await asyncio.wait_for(task, 8)
+        self.assertIn(b'"error"', asgi.body)
+        self.assertEqual(stream.pending_bytes, 0)
+
+    async def test_write_deadline_fails_unfinished_write(self):
+        """An unfinished write past its own deadline fails the stream."""
+        self.require_bounded()
+        self.routed_setup()
+        asgi, stream, task, rid = await self.chat_response("write-deadline")
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+        stream.write_deadline_seconds = 0.2
+        stream.first_content_seconds = 5.0
+
+        await self.scheduler_delta(rid, "hello", [11])
+        await asyncio.wait_for(asgi.blocked.wait(), 3)
+        # Model content already satisfied the first-content clock; it does not
+        # exempt the later blocked write.
+        self.assertIsNotNone(stream.first_content_at)
+        start = asgi.blocked_at
+        try:
+            await asyncio.wait_for(task, 3)
+        except BaseException as exc:
+            caught = exc
+        else:
+            self.fail("the blocked write did not fail")
+        elapsed = time.monotonic() - start
+        self.assertIsInstance(caught, TimeoutError)
+        if OutwardStreamWriteTimeout is not None:
+            self.assertIsInstance(caught, OutwardStreamWriteTimeout)
+        self.assertEqual(stream.failure, "write_deadline")
+        self.assertGreaterEqual(elapsed, 0.15)
+        self.assertLess(elapsed, 1.5)
+
+        abort = self.recv_frontend()
+        self.assertEqual(abort.rid, "")
+        self.assertEqual(abort.exact_rids, [rid])
+        # Blocked until the existing cleanup path acknowledges the abort.
+        self.assertEqual(stream.blocked_rids(), [rid])
+        self.scheduler_abort(rid, self.failure_echo(stream))
+        self.assertEqual(stream.blocked_rids(), [])
+        self.assertEqual(stream.retired_rids, [rid])
+        self.assertNotIn(rid, self.manager.rid_to_state)
+
+    async def test_first_content_deadline_ignores_comments_and_setup(self):
+        """Heartbeats, role/setup frames and writes never restart the clock."""
+        self.require_bounded()
+        self.start_patch(patch.object(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS", 0.05))
+        self.start_patch(patch.object(tm, "_REQUEST_STATE_WAIT_TIMEOUT", 0.05))
+        self.routed_setup()
+        asgi, stream, task, rid = await self.chat_response("first-content")
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+        stream.first_content_seconds = 0.3
+        stream.write_deadline_seconds = 60.0
+
+        # A setup-only model output (no text, no ids) still produces the
+        # adapter's role frame and heartbeats, never model content.
+        await self.scheduler_delta(rid, "", [])
+        await asyncio.sleep(0.05)
+        self.assertIsNone(stream.first_content_at)
+        t0 = time.monotonic()
+        while stream.failure is None and time.monotonic() - t0 < 2:
+            await asyncio.sleep(0.02)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(stream.failure, "first_content_deadline")
+        self.assertGreaterEqual(stream.heartbeats, 2)
+        self.assertGreaterEqual(elapsed, 0.15)
+        self.assertLess(elapsed, 1.5)
+
+        abort = self.recv_frontend()
+        self.assertEqual(abort.exact_rids, [rid])
+        self.scheduler_abort(rid, self.failure_echo(stream))
+        await asyncio.wait_for(task, 8)
+        body = asgi.body
+        self.assertIn(b'"error"', body)
+        self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+        self.assertNotIn(rid, self.manager.rid_to_state)
+
+    async def test_heartbeat_count_and_elapsed_caps(self):
+        """Each heartbeat cap binds on its own and never resets other clocks."""
+        self.require_bounded()
+        self.start_patch(patch.object(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS", 0.05))
+        self.start_patch(patch.object(tm, "_REQUEST_STATE_WAIT_TIMEOUT", 0.05))
+        self.routed_setup()
+
+        gen = self.manager.generate_request(
+            self.obj("cap-count"), prefill_heartbeat=True)
+        self.assertEqual(await anext(gen), comment("open"))
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+        stream = self.manager.rid_to_state["cap-count"].outward_stream
+        stream.max_heartbeats = 3
+        stream.heartbeat_seconds = 60.0
+        stream.first_content_seconds = 60.0
+        pending = asyncio.create_task(anext(gen))
+        for _ in range(2):
+            done, _ = await asyncio.wait({pending}, timeout=1)
+            self.assertTrue(done)
+            frame = pending.result()
+            self.assertTrue(
+                isinstance(frame, str) and frame.startswith(": "), frame)
+            pending = asyncio.create_task(anext(gen))
+        self.assertEqual(stream.heartbeats, 3)
+        # Keep the same pending request open: cancelling it would close the
+        # generator instead of observing that no further comment arrives.
+        done, _ = await asyncio.wait({pending}, timeout=0.3)
+        self.assertFalse(done, "a comment exceeded the heartbeat count cap")
+        self.finish("cap-count")
+        done, _ = await asyncio.wait({pending}, timeout=1)
+        self.assertTrue(done)
+        self.assertIsInstance(pending.result(), dict)
+        with self.assertRaises(StopAsyncIteration):
+            await anext(gen)
+
+        gen = self.manager.generate_request(
+            self.obj("cap-time"), prefill_heartbeat=True)
+        self.assertEqual(await anext(gen), comment("open"))
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+        stream = self.manager.rid_to_state["cap-time"].outward_stream
+        stream.max_heartbeats = 10_000
+        stream.heartbeat_seconds = 0.2
+        stream.first_content_seconds = 0.6
+        t0 = time.monotonic()
+        count = 0
+        last_comment = None
+        terminal = None
+        pending = asyncio.create_task(anext(gen))
+        while terminal is None and time.monotonic() - t0 < 3:
+            done, _ = await asyncio.wait({pending}, timeout=0.05)
+            if done:
+                frame = pending.result()
+                if isinstance(frame, dict):
+                    terminal = frame
+                    break
+                self.assertIsInstance(frame, str)
+                count += 1
+                last_comment = time.monotonic() - t0
+                pending = asyncio.create_task(anext(gen))
+                continue
+            if stream.failure is not None:
+                abort = self.recv_frontend()
+                self.assertEqual(abort.exact_rids, ["cap-time"])
+                self.scheduler_abort("cap-time", self.failure_echo(stream))
+                done, _ = await asyncio.wait({pending}, timeout=1)
+                self.assertTrue(done)
+                terminal = pending.result()
+                break
+        self.assertGreaterEqual(count, 1)
+        # The elapsed cap stopped comments at its own bound.
+        self.assertGreaterEqual(last_comment, 0.15)
+        self.assertLess(last_comment, 0.6)
+        self.assertEqual(stream.heartbeats, 1 + count)
+        # The heartbeat cutoff does not stop or reset the first-content clock.
+        self.assertEqual(stream.failure, "first_content_deadline")
+        self.assertGreaterEqual(time.monotonic() - t0, 0.45)
+        self.assertIsInstance(terminal, dict)
+        self.assertEqual(
+            terminal["meta_info"]["finish_reason"]["type"], "abort")
+        await gen.aclose()
 
 
 if __name__ == "__main__":

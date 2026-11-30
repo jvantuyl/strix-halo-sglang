@@ -12,6 +12,7 @@ import ast
 import concurrent.futures as futures
 import sys
 import textwrap
+import time
 import unittest
 from http import HTTPStatus
 from pathlib import Path
@@ -140,11 +141,19 @@ def grammar_class():
 def stream_classes():
     ns = {
         "logger": Mock(),
+        "time": time,
         "List": list,
         "Dict": dict,
         "Optional": object,
         "Iterable": object,
         "AbortReq": abort_req_class(IO_STRUCT),
+        # Patch 70's OutwardStream bounds (module constants in the source).
+        "OUTWARD_STREAM_MAX_PENDING_CHUNKS": 2048,
+        "OUTWARD_STREAM_MAX_PENDING_BYTES": 32 * 1024 * 1024,
+        "OUTWARD_STREAM_WRITE_DEADLINE_SECONDS": 120.0,
+        "OUTWARD_STREAM_FIRST_CONTENT_SECONDS": 1800.0,
+        "OUTWARD_STREAM_HEARTBEAT_MAX_COUNT": 512,
+        "OUTWARD_STREAM_HEARTBEAT_MAX_SECONDS": 1800.0,
     }
     OutwardStream = exec_functions(
         TOKENIZER, "OutwardStream", {
@@ -156,6 +165,12 @@ def stream_classes():
             "blocked_rids",
             "retired_rids",
             "abort",
+            "charge",
+            "release",
+            "note_content",
+            "first_content_remaining",
+            "note_heartbeat",
+            "fail",
         }, ns,
     )
     ns["OutwardStream"] = OutwardStream
@@ -377,6 +392,65 @@ class OutwardStreamTest(unittest.TestCase):
         self.assertEqual(len(m.sent), 1)
         self.assertEqual(m.sent[0].exact_rids, ["dispatched", "gone"])
         self.assertEqual(m.metrics_collector.observe_one_aborted_request.call_count, 2)
+
+
+    def test_pending_budget_counts_chunks_and_bytes(self):
+        m = self.Manager()
+        stream = m.open_outward_stream()
+        stream.max_pending_chunks = 2
+        stream.max_pending_bytes = 10
+        self.assertTrue(stream.charge(6))
+        self.assertTrue(stream.charge(4))
+        # The chunk bound trips before the byte bound on a third handoff.
+        self.assertFalse(stream.charge(0))
+        self.assertEqual((stream.pending_chunks, stream.pending_bytes), (3, 10))
+        stream.release(1, 4)
+        stream.max_pending_chunks = 4
+        self.assertTrue(stream.charge(0))
+        self.assertFalse(stream.charge(5))
+        # Release is driven by the consumer and never underflows.
+        stream.release(4, 11)
+        self.assertEqual((stream.pending_chunks, stream.pending_bytes), (0, 0))
+        stream.release(5, 5)
+
+    def test_first_content_and_heartbeat_clocks_are_independent(self):
+        m = self.Manager()
+        stream = m.open_outward_stream()
+        stream.first_content_seconds = 0.5
+        stream.heartbeat_seconds = 10.0
+        stream.max_heartbeats = 2
+        self.assertTrue(stream.note_heartbeat())
+        self.assertTrue(stream.note_heartbeat())
+        self.assertFalse(stream.note_heartbeat())
+        # Heartbeats neither reset nor consume the content clock.
+        self.assertGreater(stream.first_content_remaining(), 0.4)
+        stream.note_content()
+        self.assertIsNone(stream.first_content_remaining())
+
+        # The elapsed cap binds on its own even with count budget left.
+        m2 = self.Manager()
+        elapsed = m2.open_outward_stream()
+        elapsed.max_heartbeats = 10
+        elapsed.heartbeat_seconds = 0.0
+        self.assertFalse(elapsed.note_heartbeat())
+
+        # A failed stream never emits another comment.
+        m3 = self.Manager()
+        failed = m3.open_outward_stream()
+        self.assertTrue(failed.fail("output_backlog", "too much pending output"))
+        self.assertFalse(failed.note_heartbeat())
+
+    def test_fail_is_once_and_aborts_exactly_the_live_children(self):
+        m = self.Manager()
+        stream = m.open_outward_stream()
+        self.registered(m, stream, "child-0", "child-1")
+        self.assertTrue(stream.fail("write_deadline", "no write completed"))
+        self.assertEqual(stream.failure, "write_deadline")
+        self.assertEqual(m.sent[0].exact_rids, ["child-0", "child-1"])
+        self.assertEqual(m.sent[0].finished_reason["status_code"], 500)
+        self.assertEqual(stream.blocked_rids(), ["child-0", "child-1"])
+        self.assertFalse(stream.fail("output_backlog", "again"))
+        self.assertEqual(len(m.sent), 1)
 
 
 if __name__ == "__main__":

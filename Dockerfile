@@ -633,3 +633,14 @@ RUN python3 /tmp/patch_mamba_slot_pressure.py && rm /tmp/patch_mamba_slot_pressu
 # both profiles: administrative prefix/abort_all semantics are unchanged.
 COPY patches/patch_stream_rid_lifecycle.py /tmp/patch_stream_rid_lifecycle.py
 RUN python3 /tmp/patch_stream_rid_lifecycle.py && rm /tmp/patch_stream_rid_lifecycle.py
+
+# --- patch 70: bounded outward streaming output and stream deadlines ---
+# A connected client that stops reading accumulates producer output in its
+# request state forever, because the detokenizer/tokenizer path has no bound
+# and the ASGI body write has no deadline.  Charge both the pending handoff and
+# the write in flight against one per-response budget, fail the response
+# explicitly through patch 69's exact-RID seam, and give the first model
+# content and heartbeat comments their own independent finite clocks.
+# Applies to both profiles; passing healthy responses are unchanged.
+COPY patches/patch_outward_stream_bounds.py /tmp/patch_outward_stream_bounds.py
+RUN python3 /tmp/patch_outward_stream_bounds.py && rm /tmp/patch_outward_stream_bounds.py

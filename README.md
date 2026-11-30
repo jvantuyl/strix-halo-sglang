@@ -196,6 +196,15 @@ comments. The JSON form is staged in the inactive combined candidate
 the earlier text comments. See [patch 65](patches/65-prefill-heartbeat.md)
 and [the runbook section](docs/RUNNING_QWEN38.md#streaming-heartbeats-patch-65).
 
+Streaming output is bounded end to end by [patch 70](patches/70-bounded-outward-stream.md):
+a response that stops being read has its pending chunks/bytes capped, an
+ASGI body write that does not complete within 120 s closes that response, and
+the first model content and heartbeat comments have their own finite clocks.
+The failure uses the exact-RID abort seam from patch 69 and appears to a
+readable client as a terminal error frame, so a stalled reader no longer keeps
+a decode alive indefinitely. Healthy streaming, usage and nonstreaming
+responses are unchanged.
+
 Four small patches let SGLang run on gfx1151:
 
 1. **`sgl-kernel/setup_rocm.py`** — allow `gfx1151` in the arch list (upstream guards against anything but `gfx942`/`gfx950`).
