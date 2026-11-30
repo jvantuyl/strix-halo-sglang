@@ -32,7 +32,9 @@ class Profile(unittest.TestCase):
 
     def test_native_counts_and_off_arm(self):
         ids=exact(2049)
-        data=b": stream open\n\n: prefilling, 1 tokens remaining\n\n: prefilling, 0 tokens remaining\n\n"
+        data=(b': {"type":"heartbeat","state":"open"}\n\n'
+              b': {"type":"heartbeat","state":"prefilling","tokens_remaining":1}\n\n'
+              b': {"type":"heartbeat","state":"prefilling","tokens_remaining":0}\n\n')
         for i in (1,2):
             d=dict(output_ids=[9]*i,meta_info=dict(completion_tokens=i,prompt_tokens=len(ids),
                     cached_tokens=1984,finish_reason=dict(type="length")))

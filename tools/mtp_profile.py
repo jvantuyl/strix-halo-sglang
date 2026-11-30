@@ -83,10 +83,13 @@ def measure(srv, body, epoch, first_event=None):
         for raw in response:
             line = raw.strip()
             now = time.monotonic()
-            if line == b": stream open":
-                opened = now-start
-            elif line.startswith(b": prefilling, "):
-                comments.append([now-start,int(line.split()[2])])
+            if line.startswith(b": {"):
+                heartbeat = json.loads(line[2:])
+                state = heartbeat.get("state")
+                if state == "open":
+                    opened = now-start
+                elif state == "prefilling" and "tokens_remaining" in heartbeat:
+                    comments.append([now-start, heartbeat["tokens_remaining"]])
             elif line == b"data: [DONE]":
                 done = True
             elif line.startswith(b"data: "):

@@ -1,42 +1,110 @@
-# 65: Open streaming responses before prefill and report completed blocks
+# 65: JSON SSE heartbeats for streamed generation
 
 The OpenAI chat and completion handlers used to wait for the first model
 output before returning a streaming HTTP response. A long queue or prefill
-could consume a client's entire initial-response deadline.
+could consume a client's entire initial-response deadline, and after the
+response opened a slow block or a decode stall produced no bytes at all.
 
-With `SGLANG_PREFILL_HEARTBEAT=1`, a streaming generation request yields
-`: stream open\n\n` after frontend validation and scheduler dispatch. It does
-not wait for scheduling, prefix matching, or a GPU forward. The opening
-comment does **not** claim a block has completed. On `/v1/responses`, the
-endpoint's usual `response.created` and `response.in_progress` events can
-precede it.
+With `SGLANG_PREFILL_HEARTBEAT=1`, the supported streaming generation
+endpoints write one compact JSON object per heartbeat on an SSE comment line.
+Standard `data:` frames keep their existing content, order and framing.
 
-Each completed prefill block then sends `: prefilling, N tokens remaining\n\n`
-on that request's connection, including `0` for the final (or only) block.
-The second newline terminates the SSE frame. The count is the request's model
-prompt length minus the absolute end of that completed block, including the
-cached prefix. It is not the batch token count or a prediction based on chunk
-size. Overlap can already be scheduling the next block, so patch 65 reads the
-completed batch's CPU lengths, not the request's mutable extension range.
-Decode rows in mixed batches do not generate prefill comments.
+```text
+: {"type":"heartbeat","state":"open"}
 
-Progress uses a separate typed message on the existing output IPC path, with
-the full request ID and HTTP worker route. The tokenizer manager wakes the
-request's existing waiter without treating progress as a token or coalescing
-comments with token deltas. This preserves text, usage, and first-token
-metrics. The streaming adapters for `/v1/chat/completions`, `/v1/completions`,
-`/v1/responses`, Anthropic `/v1/messages`, and native `/generate` write the
-comments directly. Non-streaming and non-SSE engine consumers don't opt in.
+: {"type":"heartbeat","state":"queued","earlier_queue_entries":3}
+
+: {"type":"heartbeat","state":"prefilling","tokens_remaining":6230}
+
+: {"type":"heartbeat","state":"waiting"}
+
+data: {"id":"...","choices":[...]}
+
+data: [DONE]
+```
+
+Each comment is exactly `: ` + the object with no whitespace + `\n\n`.
+
+## Lifecycle
+
+- `open` is sent once after frontend validation and dispatch, before the
+  scheduler has admitted the request. It does not claim a block completed.
+  A request rejected before dispatch (validation, tokenization) gets no
+  comment and no `200` stream; `/v1/responses` still emits its usual
+  `response.created` / `response.in_progress` events first.
+- `queued` requires actual initial wait-queue membership. The scheduler emits
+  one transition when the request is appended to the initial wait queue and
+  one when it is committed into a prefill batch. `earlier_queue_entries` is
+  the nonnegative number of entries present before it at that one snapshot.
+  Under `fsched` it is not a live rank, a FIFO promise or an ETA, and it is
+  omitted for fanout when children entered at different snapshots.
+- `prefilling` carries `tokens_remaining` from each completed initial-prefill
+  block: the request's model prompt length minus the absolute end of that
+  block, including the cached prefix. `0` marks the final block. The count is
+  read from the completed batch's CPU lengths, never from the live request's
+  mutable extension range (overlap may already be scheduling the next block).
+- `waiting` is neutral: no phase is confirmed.
+- No heartbeat includes request IDs, prompts, queue internals or other
+  requests' details.
+
+## Idle floor
+
+One monotonic idle deadline per outward streaming response (the single
+request waiter or the batch fanout harness, never a per-child timer) emits a
+comment after about 15 seconds without an outward frame. Progress, ordinary
+data, the opening frame and a previous heartbeat reset it; a missed tick
+emits one comment, never a burst. The rendered state is the latest
+request-scoped phase: `queued` with its stored snapshot while in the initial
+queue, `prefilling` with the last actual remaining count, otherwise
+`waiting`. The first decode output clears the prefill phase, so a later
+decode stall reports `waiting`, not stale progress. The timer is a wait
+timeout on the existing response loop: there is no extra task, it does not
+consume or cancel the result stream, and terminal, error or disconnect ends
+it with the existing abort/cancellation behavior.
+
+## Routing and filtering
+
+Queue transitions and prefill progress are typed messages on the existing
+scheduler -> detokenizer -> tokenizer output IPC path, carrying the full
+request ID and HTTP worker route. Aborted, invalid, separate pre-queue
+grammar, retracted decode and already-admitted rows do not create or revive
+initial queue status; one snapshot is kept per request and stale/reordered
+`queued=True` updates are ignored after admission or real progress. Decode
+rows in mixed batches do not emit prefill progress.
+
+The streaming adapters for `/v1/chat/completions`, `/v1/completions`,
+`/v1/responses`, Anthropic `/v1/messages` and native `/generate` pass the
+comments through unchanged. Non-streaming and non-SSE engine consumers do not
+opt in: they never ask for heartbeats and the tokenizer manager neither
+yields comments nor arms the idle deadline.
+
+## Scope and evidence
 
 The image defaults to off. The Qwen deployment launcher enables it by
 default; set `SGLANG_PREFILL_HEARTBEAT=0` in the unit environment to disable
-both the opening and progress comments. There is no wall-clock timer: no
-repeated bytes are promised during validation, a queue wait, a stalled
-forward, or decode. An intermediary that buffers SSE or a client that resets
-its deadline only on a `data:` event may not benefit.
+all opening, queue, progress and idle comments.
 
-Run `python3 tests/check_prefill_heartbeat.py -v` in the patched serving
-image for the CPU regression. On deployment, a local chat stream on port
-8000 opened in 28 ms, sent remaining counts 6230, 4246, 2262, 278 and 0,
-and delivered first content at 10.82 s (32 output tokens). Neither that
-loopback check nor the CPU fixture tests Droid's timeout or proxy behavior.
+`tests/check_prefill_heartbeat.py` is the CPU regression (12 cases): raw chat
+JSON through validation and the real adapter, a real uvicorn/Starlette
+streaming route, the production Pickle-over-ZMQ IPC path with the detokenizer
+and tokenizer dispatchers, the real scheduler queue entry and admission
+helpers, per-chunk gate exclusions, fanout with cancellation and cleanup,
+flag-off and non-streaming paths, and the idle floor with a shortened
+interval. The shipped 7-case suite passed
+against the prior immutable image
+`sha256:0d98e210c078c73405369800c035c79862f6a93778e84ffbcbbb22b66d042626`
+before this extension. A controlled no-result fixture on that image opened
+the stream and then produced no frame for 0.600 s; the extended source, with
+its idle constant shortened to 0.2 s for the probe, emitted a `waiting`
+comment at 0.200 s. This demonstrates the missing floor and its fix, not the
+reported cold 60k+ live incident: there is no request-correlated trace for
+that incident and the single cold real-model raw-curl probe remains deferred
+to a separately approved window. An intermediary that buffers SSE can still
+delay every comment, and the deferred probe is the only check of the real
+model, transport and client path.
+
+Run the CPU regression in the patched serving image:
+
+```bash
+python3 tests/check_prefill_heartbeat.py -v
+```

@@ -56,8 +56,10 @@
 #     (a bs-row gather per step; idle without images). Set it empty to keep
 #     every weight in VRAM.
 #   - SGLANG_PREFILL_HEARTBEAT (1 for this deployment): open generation SSE
-#     after dispatch, then send a comment after each completed prompt block.
-#     Set to 0 to disable. Non-streaming JSON is unchanged.
+#     after dispatch, report scheduler-confirmed queue/admission state and
+#     remaining tokens per completed prompt block, and send a JSON comment
+#     after ~15 s without an outward frame. Set to 0 to disable. Non-streaming
+#     JSON is unchanged.
 #   - Chat template: configs/chat/qwen38.jinja, the checkpoint's stock template
 #     plus a `default_system_prompt` kwarg (QWEN38_CHAT_TEMPLATE= to use the
 #     checkpoint's own file). The server-wide defaults go in through

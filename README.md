@@ -186,6 +186,14 @@ For later Qwen3.8 patches, see the [serving runbook](docs/RUNNING_QWEN38.md),
 including [QSA compression across cached prefixes in mixed prefill](patches/55-qsa-cross-prefix.md)
 and the [opt-in service-time scheduler](patches/57-fsched.md).
 
+Streaming generation can also carry opt-in JSON heartbeat comments with
+`SGLANG_PREFILL_HEARTBEAT=1` (the Qwen launcher default): an `open` frame
+after frontend dispatch, scheduler-confirmed `queued`/`waiting`/`prefilling`
+state, actual remaining prefill tokens, and a 15-second per-response idle
+floor. Standard `data:` frames and usage are unchanged, and `0` disables all
+comments. See [patch 65](patches/65-prefill-heartbeat.md) and
+[the runbook section](docs/RUNNING_QWEN38.md#streaming-heartbeats-patch-65).
+
 Four small patches let SGLang run on gfx1151:
 
 1. **`sgl-kernel/setup_rocm.py`** — allow `gfx1151` in the arch list (upstream guards against anything but `gfx942`/`gfx950`).

@@ -143,7 +143,7 @@ part of the rollback.
 | [62](../patches/62-scheduler-idle-log.md) | Emit one INFO line after five seconds fully idle | Waiting, chunked and overlapping work must drain first. A new request cancels the pending notice. Health probes and control polling alone do not trigger it. `tests/check_scheduler_idle_log.py`. |
 | [63](../patches/63-batch-heading-underline.md) | Underline the leading mixed, decode and prefill batch headings | Live. Existing field colors and structured events stay unchanged. `SGLANG_QWEN4_STATUS_COLOR=0` keeps headings plain. |
 | [64](../patches/64-fsched-mtp-off.md) | Allow native single-token decode as well as NEXTN 3/1/4 under `fsched` | Live; production still uses MTP. Both private arms passed native-prefix and Q8 quality checks. See the [comparison status](../bench/mtp-on-off-baseline-plan.md). |
-| [65](../patches/65-prefill-heartbeat.md) | Open generation SSE after dispatch and send one comment per completed prompt block | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Public port 8000 opened in 28 ms; five comments preceded first content at 10.82 s. `0` restores prior stream behavior. Non-streaming JSON is unchanged. |
+| [65](../patches/65-prefill-heartbeat.md) | Opt-in JSON SSE heartbeats: `open` after validation and dispatch, scheduler-confirmed `queued`/`waiting`/`prefilling`, actual `tokens_remaining` per completed prefill block, and a 15-second per-response idle floor | Live with `SGLANG_PREFILL_HEARTBEAT=1`. Every heartbeat is one compact JSON object on a `: ` comment; `data:`, usage and `[DONE]` framing are unchanged. The shipped 7-case CPU suite passed on the prior image; the extended 12-case suite covers raw chat JSON, Pickle ZMQ IPC, queue/admission, fanout, gate exclusions and idle. The reported cold 60k+ incident is unconfirmed and its real-model probe is deferred. `0` disables all comments. |
 | [66](../patches/66-hicache-disk.md) | Buffer-only disk lifecycle for recurrent and side-state pages (per-pool write/ack beliefs, Mamba request/node load-back, narrow fsched eligibility, finished-insert prefix clamp, terminal split at the restorable page, recurrent checkpoint published only at its capture depth) | Trial profile only; the production step asserts the fence and fsched guard are unchanged. The fsched HiCache exception accepts only the unified tree with the loaded `Qwen4ExpForConditionalGeneration` target, `Qwen4ExpForCausalLMMTP` draft runner and resolved real EAGLE 3/1/4 (not plain decode, EAGLE3/FROZEN_KV_MTP or paths/served names). `tests/check_hicache_disk.py` runs against the real file backend (155 checks). |
 | [67](../patches/67-hicache-stream.md) | Budgeted page-aligned write and restore windows through the buffer-mode engines (pinned backing resolved and reserved before the first pin, windowed D2H/storage write and windowed fetch/H2D, compound-state publication only at the last component, drain-before-reuse on faults and cancellation) | Trial profile only; the production step asserts the pin's single-span staging, `PrefetchOperation`, `page_contiguous_segments`/`batch_get_segments`/`plan_buffer_backing` and the fsched/fence guards are unchanged. A write intent larger than the arena streams through per-batch write and storage acks with only that batch's per-pool beliefs published; a window that cannot start because every staging slot is busy defers instead of failing the group (queue head, source pin and beliefs kept, retried next tick), a window deferred *at its predecessor's storage ack* is resumed by the same flush gate (it used to strand the group, truncating the node's stored span and pinning `is_idle` false), only one window per group is in flight, and a second intent for a node whose chain already runs is dropped rather than writing the span twice; a multi-window restore fetches, loads and frees one page-aligned window at a time, kicks the cache controller's load queue after each window, and publishes/credits only at the final copy. Rounded backing for every pool is resolved from the device pools and reserved before the first host pool pins, so an over-budget stack is refused with nothing allocated; registration then verifies the actual pinned bytes. File pages are read/written through the hosts' contiguous page runs or one bounded pageable scratch page, so no pinned dummy pages remain outside the ledger, and a segmented page write completes every short positive `write` count before its rename (zero progress, an invalid count or an I/O error fails that page, removing only its temp file and reservation). A missing required component, partial I/O or abort frees every window, lease and request slot and credits zero; an abort while a window's H2D is still copied settles the request but holds the copy-owned host source, device destination and lease until the late fill ack, which drains them exactly once and never launches, stages, publishes or credits the aborted restore. Readback: `sglang:hicache_staging_{limit,backing,pinned_allocated,pinned_current,pinned_peak,scratch_reserved,scratch_peak,high_water,leased}_bytes`, `..._windows_{write,read}`, `..._refusals`. `tests/check_hicache_stream.py` runs against the real file backend (236 checks). File-LRU eviction telemetry counts only a committed managed page whose unlink really succeeded (startup trim included; failed unlink, already-missing victim, explicit `clear()` and temporary/pending cleanup excluded) and publishes paired cumulative `sglang:hicache_file_evicted_{files,bytes}_total` counters on the existing storage labels, with no double-counting across repeated polls, continuation across backend replacement and no persistent state. `tests/check_hicache_eviction_metrics.py` (39 checks) drives real capped-file turnover and the real `/metrics` route; `tests/check_hicache_eviction_export.py` is the matching private CPU-only staged-image fixture. |
 | [10](../patches/10-sleep-on-idle-default.md) | Idle scheduler sleeps | unchanged, re-anchored to the new `arg_groups` layout |
@@ -152,6 +152,59 @@ part of the rollback.
 Everything else (GDN, QSA prefill attention and indexer projections, the
 HyperConnection layers other than the mix, fused sigmoid-mul, n-gram hashing)
 is pure Triton upstream and runs unmodified.
+
+### Streaming heartbeats (patch 65)
+
+`SGLANG_PREFILL_HEARTBEAT=1` (the Qwen launcher default; `0` disables it)
+adds opt-in progress comments to the streaming generation endpoints. Each is
+one compact JSON object on an SSE comment line followed by `\n\n`; normal
+`data:`, usage and `[DONE]` frames are unchanged:
+
+```text
+: {"type":"heartbeat","state":"open"}
+: {"type":"heartbeat","state":"queued","earlier_queue_entries":3}
+: {"type":"heartbeat","state":"prefilling","tokens_remaining":6230}
+: {"type":"heartbeat","state":"waiting"}
+```
+
+- `open` is sent once after frontend validation and dispatch, before
+  scheduler admission. A rejected pre-dispatch request gets none.
+- `queued` is emitted only on actual initial wait-queue entry. The optional
+  `earlier_queue_entries` is the number of entries present before the request
+  at that snapshot; under `fsched` it is not a live rank or ETA. It is
+  omitted when fanout children entered at different snapshots, and a
+  committed admission clears queue state. Invalid, aborted, pre-queue
+  grammar and retracted decode work never create it.
+- `prefilling` carries `tokens_remaining` from completed initial-prefill
+  blocks (`0` on the final block), measured from the completed batch, not
+  estimated.
+- `waiting` is the neutral state when no phase is confirmed.
+- After about 15 seconds without any outward frame on that response, one
+  comment is emitted with the latest known state; another only after another
+  quiet interval. Progress, data and prior heartbeats reset the deadline.
+  There is one deadline per outward stream (fanout included), no extra task,
+  and terminal, error and disconnect behavior is unchanged. Decode stalls
+  report `waiting`.
+
+Only the streaming chat, completion, Responses, Anthropic and native
+`/generate` adapters opt in; non-streaming JSON is unchanged. The CPU
+regression is:
+
+```bash
+python3 tests/check_prefill_heartbeat.py -v
+```
+
+It drives raw chat JSON through the real adapter and route, the production
+Pickle-over-ZMQ IPC path, scheduler queue/admission, the per-chunk gates,
+fanout, flag-off and the idle floor. The prior immutable image passed the
+shipped 7-case suite; a controlled no-result fixture on that image then sent
+no frame for 0.600 s, while the extended source (idle interval shortened to
+0.2 s in the probe) emitted `waiting` at 0.200 s. The reported cold 60k+
+live streaming incident is **not** reproduced: no request-correlated trace
+exists for it. The single cold real-model raw-curl probe remains deferred to
+a separately approved quiet window, and an intermediary that buffers SSE can
+still delay comments. Do not treat the CPU fixture as evidence about the
+real model or client path.
 
 ### HiCache trial: private build and launch
 
