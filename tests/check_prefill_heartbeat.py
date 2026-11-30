@@ -22,6 +22,7 @@ if not torch.cuda.is_available():
     torch.version.hip = None
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.entrypoints import http_server
 from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
 from sglang.srt.entrypoints.openai import serving_chat, serving_completions, serving_responses
@@ -32,6 +33,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ResponsesRequest,
 )
 from sglang.srt.managers import io_struct as io, tokenizer_manager as tm
+from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.detokenizer_manager import DetokenizerManager
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import SchedulerBatchResultProcessor
@@ -178,6 +180,11 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         m._tokenize_one_request = AsyncMock(side_effect=lambda obj: m._create_tokenized_object(obj, "", obj.input_ids))
         m.create_abort_task = Mock(return_value=None)
         m.abort_request = Mock()
+        # Tests that do not route the frontend still exercise failure cleanup
+        # (the exact-RID abort); keep that send on an in-memory sink.
+        m.send_to_scheduler = Mock()
+        m.tokenizer_ipc_name = None
+        m.enable_metrics = False
         m.init_communicators = Mock()
         tm.TokenizerManager.init_request_dispatcher(m)
         self.dispatched = asyncio.Event()
@@ -188,10 +195,10 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
             m._mark_state_dispatched(obj.rid)
             self.dispatched.set()
 
-        def init(obj, request=None):
+        def init(obj, request=None, outward_stream=None):
             if getattr(obj, "is_single", True) is False:
                 for i in range(len(obj.rid)):
-                    init(obj[i])
+                    init(obj[i], outward_stream=outward_stream)
                 return
             stats = Mock(response_sent_to_client_time=0)
             stats.get_response_sent_to_client_realtime.return_value = 100.0
@@ -200,6 +207,7 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
             stats.first_token_time = 1.0
             stats.trace_ctx = NS(tracing_enable=False)
             m.rid_to_state[obj.rid] = tm.ReqState([], False, asyncio.Event(), obj, stats)
+            m.rid_to_state[obj.rid].outward_stream = outward_stream
 
         m._init_req_state, m._send_one_request = init, dispatch
         self.start_patch(patch.object(tm, "get_schedule", return_value=NS(schedule_policy="lpm")))
@@ -1029,7 +1037,12 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
                         break
                 await asyncio.sleep(0.01)
             self.assertEqual(len(aborts), 1, "disconnect did not send exactly one abort")
-            self.assertEqual(aborts[0].rid, rid)
+            # The transport cleanup may target by exact RID (patch 69) instead
+            # of the administrative prefix form; either names this request only.
+            self.assertTrue(
+                aborts[0].rid == rid
+                or (aborts[0].rid == "" and aborts[0].exact_rids == [rid]),
+                aborts[0])
             state = self.manager.rid_to_state[rid]
             self.assertTrue(state.abort_sent)
 
@@ -1047,6 +1060,114 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
             if t is not me and not t.done()
             and ("_stream_one_response" in repr(t.get_coro())
                  or "_stream_with_idle" in repr(t.get_coro()))], [])
+
+
+    async def test_exact_rid_stream_lifecycle(self):
+        """Exact dispatch/abort/retirement for one outward stream (patch 69)."""
+        if not hasattr(tm, "OutwardStream") or not hasattr(io.AbortReq, "matches"):
+            self.skipTest("exact-RID outward stream seam only")
+        self.routed_setup()
+        m = self.manager
+        m.config_value = lambda name: None
+
+        # A real generate_request registers the child only after dispatch.
+        obj = self.obj("stream-wire")
+        gen = m.generate_request(obj, prefill_heartbeat=True)
+        self.assertEqual(await anext(gen), comment("open"))
+        await asyncio.wait_for(self.dispatched.wait(), 2)
+        stream = obj.outward_stream
+        self.assertIsInstance(stream, tm.OutwardStream)
+        self.assertEqual(stream.dispatched_rids, ["stream-wire"])
+        self.assertEqual(stream.live_rids(), ["stream-wire"])
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+        await self.scheduler_result(
+            "stream-wire", "hello", [11], {"type": "stop"})
+        self.assertEqual((await anext(gen))["text"], "hello")
+        with self.assertRaises(StopAsyncIteration):
+            await anext(gen)
+        self.assertNotIn("stream-wire", m.rid_to_state)
+        self.assertEqual(stream.retired_rids, ["stream-wire"])
+
+        # Two actually dispatched children; a created but undispatched
+        # sibling is not part of the stream.
+        stream = m.open_outward_stream()
+        for rid in ("child-0", "child-1"):
+            m._init_req_state(self.obj(rid), outward_stream=stream)
+            m._mark_state_dispatched(rid)
+        m._init_req_state(self.obj("child-never"), outward_stream=stream)
+        self.assertEqual(stream.dispatched_rids, ["child-0", "child-1"])
+
+        self.assertEqual(
+            stream.abort(abort_message="transport failed"),
+            ["child-0", "child-1"])
+        msg = self.recv_frontend()
+        self.assertIsInstance(msg, io.AbortReq)
+        self.assertEqual(msg.rid, "")
+        self.assertEqual(msg.exact_rids, ["child-0", "child-1"])
+        self.assertEqual(msg.abort_message, "transport failed")
+        self.assertEqual(stream.live_rids(), [])
+        self.assertEqual(sorted(stream.blocked_rids()), ["child-0", "child-1"])
+        # Repeated failure sends nothing new.
+        self.assertEqual(stream.abort(), [])
+        self.assertFalse(self.frontend_pull.poll(50))
+
+        # The real scheduler abort entry point. Only the exact waiting RID is
+        # removed, only the exact running RID is marked to finish, and the
+        # prefix-colliding/healthy peers keep progressing.
+        self.start_patch(patch.object(
+            scheduler_module, "get_serving",
+            return_value=NS(weight_version=None)))
+        self.start_patch(patch.object(
+            scheduler_module, "compute_weight_version_spans",
+            return_value=None))
+        sched = object.__new__(Scheduler)
+        sched.chunked_req = None
+        sched._pending_chunked_abort_req = None
+        sched._pending_chunked_abort_spec = None
+        sched.mm_receiver = None
+        sched.dllm_config = None
+        grammar = object.__new__(GrammarManager)
+        grammar.grammar_queue = []
+        sched.grammar_manager = grammar
+        sched.disaggregation_mode = DisaggregationMode.NULL
+        sched._release_aborted_request = Mock()
+        sched.beam_coordinator = Mock()
+        sched.echoes = []
+        sched.ipc_channels = NS(send_to_tokenizer=NS(
+            send_output=lambda req, _receiver: sched.echoes.append(req)))
+        wait_exact = self.queued_req("wait-0")
+        wait_peer = self.queued_req("wait-0-peer")
+        wait_healthy = self.queued_req("healthy")
+        for req in (wait_exact, wait_peer, wait_healthy):
+            req.kv = NS(holds_mamba=False)
+            req.weight_version_events = []
+            req.output_ids = []
+            req.finished = lambda: False
+        run_exact = NS(rid="run-0", to_finish=None, kv=NS(holds_mamba=False),
+                       finished=lambda: False)
+        run_peer = NS(rid="run-0-peer", to_finish=None,
+                      kv=NS(holds_mamba=False), finished=lambda: False)
+        sched.waiting_queue = [wait_exact, wait_peer, wait_healthy]
+        sched.collect_inflight_reqs = lambda: [run_exact, run_peer]
+
+        sched.abort_request(io.AbortReq(rid="", exact_rids=["wait-0", "run-0"]))
+
+        self.assertEqual(
+            [r.rid for r in sched.waiting_queue], ["wait-0-peer", "healthy"])
+        self.assertIsNotNone(run_exact.to_finish)
+        self.assertIsNone(run_peer.to_finish)
+        self.assertEqual([e.rid for e in sched.echoes], ["wait-0"])
+
+        # The ordinary abort echo retires exactly the aborted children; the
+        # undispatched sibling is untouched, and a later failure is a no-op.
+        for rid in ("child-0", "child-1"):
+            self.scheduler_abort(rid)
+            self.assertNotIn(rid, m.rid_to_state)
+        self.assertEqual(stream.blocked_rids(), [])
+        self.assertEqual(stream.retired_rids, ["child-0", "child-1"])
+        self.assertIn("child-never", m.rid_to_state)
+        self.assertEqual(stream.abort(), [])
+        self.assertFalse(self.frontend_pull.poll(50))
 
 
 if __name__ == "__main__":

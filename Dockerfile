@@ -623,3 +623,13 @@ RUN python3 /tmp/patch_hicache_stream.py && rm /tmp/patch_hicache_stream.py
 # Applies to both profiles: with a replacement available nothing changes.
 COPY patches/patch_mamba_slot_pressure.py /tmp/patch_mamba_slot_pressure.py
 RUN python3 /tmp/patch_mamba_slot_pressure.py && rm /tmp/patch_mamba_slot_pressure.py
+
+# --- patch 69: exact-RID outward stream abort and retirement seam ---
+# A failed streaming response must abort only the child RIDs it actually
+# dispatched: the pin's abort contract matches by rid prefix, so one short RID
+# (or a repeated failure) could sweep an unrelated live request.  AbortReq
+# gains an exact-RID set; the tokenizer registers children at real dispatch and
+# retires them when the existing cleanup path removes their state.  Applies to
+# both profiles: administrative prefix/abort_all semantics are unchanged.
+COPY patches/patch_stream_rid_lifecycle.py /tmp/patch_stream_rid_lifecycle.py
+RUN python3 /tmp/patch_stream_rid_lifecycle.py && rm /tmp/patch_stream_rid_lifecycle.py

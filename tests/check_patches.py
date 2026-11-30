@@ -263,6 +263,16 @@ def check_pinned_tree(src: Path, steps: list[tuple[str, str]]) -> int:
         result.returncode == 0,
     )
 
+    # Patch 69 is profile-independent: the exact-RID transport seam must hold
+    # in both replays.
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "tests/check_stream_rid_lifecycle.py"), str(src)]
+    )
+    check(
+        "exact-RID outward stream abort and retirement",
+        result.returncode == 0,
+    )
+
     if "--test-ple-hotset" in sys.argv:
         # Exercise the replayed source before the temporary checkout is removed.
         test = ROOT / "tests/check_ple_hotset_eviction.py"
