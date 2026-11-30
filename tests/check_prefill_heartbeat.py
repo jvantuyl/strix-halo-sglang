@@ -44,10 +44,14 @@ try:  # patch 70 only
     from sglang.srt.entrypoints.outward_stream import (
         OUTWARD_STREAM_SCOPE_KEY,
         OutwardStreamWriteTimeout,
+        BoundedStreamingResponse,
     )
 except ImportError:  # the baseline image keeps the unchanged streaming path
     OUTWARD_STREAM_SCOPE_KEY = "sglang.outward_stream"
     OutwardStreamWriteTimeout = None
+    BoundedStreamingResponse = None
+
+from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
 
 
 def comment(state, **fields):
@@ -1536,6 +1540,411 @@ class Heartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             terminal["meta_info"]["finish_reason"]["type"], "abort")
         await gen.aclose()
+
+    # ---- Outward finalization: terminal charge, warmup deadline, drain, -----
+    # ---- and the non-chat adapters' raw ASGI wire contracts. ---------------
+
+    def response_scope(self, path):
+        return {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "client": ("127.0.0.1", 1),
+            "server": ("127.0.0.1", 80),
+        }
+
+    async def wait_for_body(self, asgi, marker, timeout=3):
+        t0 = time.monotonic()
+        while marker not in asgi.body:
+            if time.monotonic() - t0 > timeout:
+                self.fail(f"response never wrote {marker!r}: {asgi.body!r}")
+            await asyncio.sleep(0.01)
+
+    async def recv_frontend_async(self, task=None, timeout=3):
+        """Wait for the dispatch without blocking the loop the generator needs."""
+        t0 = time.monotonic()
+        while not self.frontend_pull.poll(0):
+            if task is not None and task.done():
+                task.result()  # surface an early adapter error
+            if time.monotonic() - t0 > timeout:
+                self.fail("no frontend IPC dispatch")
+            await asyncio.sleep(0.005)
+        return io.sock_recv(self.frontend_pull)
+
+    async def drive_response(self, response, path, scope=None, asgi=None):
+        """Run one real response through raw ASGI and the scheduler IPC."""
+        self.manager.config_value = lambda name: None
+        self.start_patch(patch.object(
+            tm, "get_spec", return_value=NS(speculative_algorithm=None)))
+        asgi = asgi or ControlledASGI(block=False)
+        scope = scope or self.response_scope(path)
+        task = asyncio.create_task(response(scope, asgi.receive, asgi.send))
+        self.addAsyncCleanup(self._close_asgi, asgi, task)
+        tokenized = await self.recv_frontend_async(task)
+        rid = tokenized.rid
+        await self.scheduler_delta(rid, "alpha", [11])
+        await self.wait_for_body(asgi, b"alpha")
+        await self.scheduler_result(rid, "omega", [12], {"type": "stop"})
+        await asyncio.wait_for(task, 8)
+        self.assertEqual(asgi.sent[0]["type"], "http.response.start")
+        self.assertEqual(asgi.sent[0]["status"], HTTPStatus.OK)
+        headers = {k.lower(): v for k, v in asgi.sent[0]["headers"]}
+        self.assertIn(b"text/event-stream", headers[b"content-type"])
+        return asgi, rid
+
+    @staticmethod
+    def sse_json(body):
+        return [
+            json.loads(frame[6:])
+            for frame in body.split(b"\n\n")
+            if frame.startswith(b"data: {")
+        ]
+
+    @staticmethod
+    def sse_events(body):
+        events = []
+        for frame in body.split(b"\n\n"):
+            lines = frame.split(b"\n")
+            if len(lines) >= 2 and lines[0].startswith(b"event: "):
+                events.append((lines[0][7:].decode(), json.loads(lines[1][6:])))
+        return events
+
+    @staticmethod
+    def completion_text(frames):
+        return "".join(
+            choice.get("text") or ""
+            for frame in frames
+            for choice in frame.get("choices") or []
+        )
+
+    async def test_terminal_output_stays_charged_through_send(self):
+        """An accepted terminal keeps its handoff charge until its write ends."""
+        self.require_bounded()
+        self.routed_setup()
+        asgi, stream, task, rid = await self.chat_response(
+            "terminal-charge", marker=b"omega")
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+
+        await self.scheduler_delta(rid, "alpha", [11])
+        await asyncio.wait_for(
+            asyncio.create_task(self._wait_pending(stream, 0)), 3)
+        await self.scheduler_result(rid, "omega", [12], {"type": "stop"})
+        await asyncio.wait_for(asgi.blocked.wait(), 3)
+        # The terminal was drained from out_list and handed to ASGI; its
+        # charge is still held because that final write has not completed.
+        self.assertEqual(stream.pending_chunks, 1)
+        self.assertGreater(stream.pending_bytes, len(b"omega"))
+        self.assertIsNone(stream.failure)
+        self.assertEqual(stream.blocked_rids(), [])
+
+        asgi.release.set()
+        await asyncio.wait_for(task, 8)
+        self.assertEqual(stream.pending_chunks, 0)
+        self.assertEqual(stream.pending_bytes, 0)
+        body = asgi.body
+        self.assertEqual(
+            "".join(c["delta"].get("content") or "" for d in self.sse_json(body)
+                    for c in d["choices"]),
+            "alphaomega",
+        )
+        self.assertNotIn(b'"error"', body)
+        self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+
+    @staticmethod
+    async def _wait_pending(stream, expected, timeout=3):
+        t0 = time.monotonic()
+        while stream.pending_chunks != expected:
+            if time.monotonic() - t0 > timeout:
+                raise AssertionError(
+                    f"pending_chunks stayed {stream.pending_chunks}, "
+                    f"expected {expected}")
+            await asyncio.sleep(0.01)
+
+    async def test_terminal_over_budget_fails_without_abort_echo(self):
+        """An over-budget terminal is an explicit error, never a success."""
+        self.require_bounded()
+        self.routed_setup()
+        asgi, stream, task, rid = await self.chat_response(
+            "terminal-over", marker=b"alpha")
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+
+        await self.scheduler_delta(rid, "alpha", [11])
+        await asyncio.wait_for(asgi.blocked.wait(), 3)
+        # Exactly the in-flight write fits; the terminal itself overflows.
+        stream.max_pending_chunks = 1
+        await self.scheduler_result(rid, "omega", [12], {"type": "stop"})
+        self.assertEqual(stream.failure, "output_backlog")
+        self.assertEqual(stream.pending_chunks, 1)
+        # The finished RID was already retired, so no abort could echo and
+        # the producer queued the explicit error terminal instead of payload.
+        self.assertNotIn(rid, self.manager.rid_to_state)
+        self.assertFalse(self.frontend_pull.poll(200), "an echo was expected")
+        self.assertEqual(stream.retired_rids, [rid])
+
+        asgi.release.set()
+        await asyncio.wait_for(task, 8)
+        body = asgi.body
+        self.assertIn(b'"error"', body)
+        self.assertIn(stream.failure_message.encode(), body)
+        self.assertNotIn(b"omega", body)  # the over-budget payload is dropped
+        self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+        self.assertEqual(stream.pending_chunks, 0)
+        self.assertEqual(stream.pending_bytes, 0)
+
+    async def test_hidden_warmup_respects_first_content_deadline(self):
+        """The n>1 hidden warmup cannot outlive the outward content deadline."""
+        self.require_bounded()
+        self.start_patch(
+            patch.object(tm, "OUTWARD_STREAM_FIRST_CONTENT_SECONDS", 0.3))
+        self.manager.config_value = lambda name: None
+        self.use_frontend_ipc()
+
+        async def run_warmup(heartbeat, rid):
+            obj = self.obj(None)
+            obj.sampling_params = {"n": 2}
+            gen = self.manager.generate_request(obj, prefill_heartbeat=heartbeat)
+            seen = []
+
+            async def consume():
+                while True:
+                    item = await anext(gen)
+                    seen.append(item)
+                    if isinstance(item, dict):
+                        return item
+
+            consumer = asyncio.create_task(consume())
+            self.addAsyncCleanup(self._close_gen, consumer, gen)
+            tokenized = await self.recv_frontend_async(consumer)
+            warmup = tokenized.rid
+            self.assertFalse(tokenized.stream, "hidden warmup must not stream")
+            stream = obj.outward_stream
+            t0 = time.monotonic()
+            while stream.failure is None and time.monotonic() - t0 < 2:
+                await asyncio.sleep(0.02)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(stream.failure, "first_content_deadline")
+            # Warmup output, comments and setup never satisfy the clock.
+            self.assertIsNone(stream.first_content_at)
+            self.assertGreaterEqual(elapsed, 0.15)
+            self.assertLess(elapsed, 1.5)
+            abort = self.recv_frontend()
+            self.assertEqual(abort.exact_rids, [warmup])
+            self.scheduler_abort(warmup, self.failure_echo(stream))
+            terminal = await asyncio.wait_for(consumer, 3)
+            self.assertEqual(
+                terminal["meta_info"]["finish_reason"]["type"], "abort")
+            self.assertEqual(
+                terminal["meta_info"]["finish_reason"]["message"],
+                stream.failure_message,
+            )
+            if heartbeat:
+                comments = [x for x in seen if isinstance(x, str)]
+                self.assertGreaterEqual(len(comments), 1)
+                self.assertTrue(all(c.startswith(": ") for c in comments))
+            else:
+                self.assertEqual(seen, [terminal])
+            print("WARMUP_TERMINAL", heartbeat, flush=True)
+            with self.assertRaises(StopAsyncIteration):
+                await anext(gen)
+            print("WARMUP_EXHAUSTED", heartbeat, flush=True)
+
+        self.start_patch(patch.object(tm, "PREFILL_IDLE_HEARTBEAT_SECONDS", 0.05))
+        await run_warmup(False, "warmup-quiet")
+        await run_warmup(True, "warmup-comments")
+
+    async def _close_gen(self, consumer, gen):
+        if not consumer.done():
+            consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await gen.aclose()
+
+    async def drain_case(self, rid, marker):
+        asgi, stream, task, rid = await self.chat_response(rid, marker=marker)
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+        await self.scheduler_delta(rid, "alpha", [11])
+        await self.scheduler_result(rid, "omega", [12], {"type": "stop"})
+        await asyncio.wait_for(asgi.blocked.wait(), 4)
+        # Scheduler work is released; only the outer adapter write is left.
+        self.assertNotIn(rid, self.manager.rid_to_state)
+        self.assertEqual(stream.http_drain_rids(), [rid])
+        self.assertEqual(self.manager.outward_request_counts(), (0, 1))
+        self.assertEqual(
+            self.collector.set_outward_request_counts.call_args.kwargs[
+                "http_drain"],
+            1,
+        )
+        asgi.release.set()
+        await asyncio.wait_for(task, 8)
+        self.assertEqual(stream.http_drain_rids(), [])
+        self.assertEqual(self.manager.outward_request_counts(), (0, 0))
+        self.assertTrue(asgi.body.endswith(b"data: [DONE]\n\n"))
+        return stream
+
+    async def test_http_drain_spans_adapter_finish_usage_and_done(self):
+        """HTTP-only drain is owned by the outer response, not the generator."""
+        self.require_bounded()
+        self.routed_setup()
+        self.collector = Mock()
+        self.manager.metrics_collector = self.collector
+
+        # Usage chunk pending: the terminal was yielded, the adapter is still
+        # writing its finish/usage tail.
+        stream = await self.drain_case("drain-usage", b'"usage"')
+        calls = len(self.collector.set_outward_request_counts.call_args_list)
+        self.assertEqual(
+            self.collector.set_outward_request_counts.call_args.kwargs[
+                "http_drain"],
+            0,
+        )
+        # Completion cleared drain exactly once; a repeated teardown is a no-op.
+        stream.finish_http_drain()
+        self.assertEqual(
+            len(self.collector.set_outward_request_counts.call_args_list), calls)
+
+        # [DONE] pending: still visible through the final send.
+        await self.drain_case("drain-done", b"[DONE]")
+        self.assertEqual(self.manager.outward_request_counts(), (0, 0))
+
+    async def test_http_drain_clears_on_response_teardown(self):
+        """A cancelled response clears its own drain entry."""
+        self.require_bounded()
+        self.routed_setup()
+        self.collector = Mock()
+        self.manager.metrics_collector = self.collector
+        asgi, stream, task, rid = await self.chat_response(
+            "drain-teardown", marker=b"[DONE]")
+        self.assertIsInstance(self.recv_frontend(), io.TokenizedGenerateReqInput)
+        await self.scheduler_delta(rid, "alpha", [11])
+        await self.scheduler_result(rid, "omega", [12], {"type": "stop"})
+        await asyncio.wait_for(asgi.blocked.wait(), 4)
+        self.assertEqual(self.manager.outward_request_counts(), (0, 1))
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(stream.http_drain_rids(), [])
+        self.assertEqual(self.manager.outward_request_counts(), (0, 0))
+
+    async def test_completions_route_wire_contract(self):
+        self.require_bounded()
+        self.use_frontend_ipc()
+        asgi = ControlledASGI(block=False)
+        scope = self.response_scope("/v1/completions")
+        raw = Request(scope, asgi.receive)
+        request = CompletionRequest(
+            model="fixture", prompt="hi", max_tokens=4, stream=True,
+            stream_options={"include_usage": True})
+        response = await self.comp._handle_streaming_request(
+            self.obj("comp-wire"), request, raw)
+        asgi, _ = await self.drive_response(
+            response, "/v1/completions", scope=scope, asgi=asgi)
+        body = asgi.body
+        frames = self.sse_json(body)
+        self.assertEqual(self.completion_text(frames), "alphaomega")
+        usage = [f["usage"] for f in frames if f.get("usage")]
+        self.assertTrue(usage)
+        self.assertEqual(usage[-1]["prompt_tokens"], 19)
+        self.assertGreater(usage[-1]["completion_tokens"], 0)
+        self.assertEqual(body.count(b"data: [DONE]"), 1)
+        self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+        self.assertNotIn(b'"error"', body)
+        self.assertIn(b": {", body)  # heartbeat comments stay comments
+
+    async def test_anthropic_route_wire_contract(self):
+        self.require_bounded()
+        if BoundedStreamingResponse is None:
+            self.skipTest("bounded outward stream only")
+        self.use_frontend_ipc()
+        anthropic = object.__new__(AnthropicServing)
+        anthropic.openai_serving_chat = self.chat
+        request = AnthropicMessagesRequest(
+            model="fixture", max_tokens=4, stream=True,
+            messages=[{"role": "user", "content": "hi"}])
+        response = BoundedStreamingResponse(
+            anthropic._generate_anthropic_stream(
+                self.obj("anth-wire"), self.req, request, None),
+            media_type="text/event-stream",
+        )
+        asgi, _ = await self.drive_response(response, "/v1/messages")
+        body = asgi.body
+        events = self.sse_events(body)
+        names = [name for name, _ in events]
+        self.assertEqual(names[0], "message_start")
+        self.assertEqual(names[-1], "message_stop")
+        self.assertEqual(names.count("message_stop"), 1)
+        text = "".join(
+            event["delta"].get("text") or ""
+            for name, event in events
+            if name == "content_block_delta"
+            and event.get("delta", {}).get("type") == "text_delta"
+        )
+        self.assertEqual(text, "alphaomega")
+        delta = [e for n, e in events if n == "message_delta"]
+        self.assertTrue(delta)
+        self.assertGreater(delta[-1]["usage"]["output_tokens"], 0)
+        self.assertNotIn(b"[DONE]", body)
+        self.assertNotIn(b'"error"', body)
+
+    async def test_generate_route_wire_contract(self):
+        self.require_bounded()
+        self.use_frontend_ipc()
+        self.start_patch(patch.object(
+            http_server, "_global_state", NS(tokenizer_manager=self.manager)))
+        asgi = ControlledASGI(block=False)
+        scope = self.response_scope("/generate")
+        raw = Request(scope, asgi.receive)
+        response = await http_server.generate_request(self.obj("gen-wire"), raw)
+        asgi, _ = await self.drive_response(
+            response, "/generate", scope=scope, asgi=asgi)
+        body = asgi.body
+        frames = self.sse_json(body)
+        self.assertEqual("".join(f.get("text") or "" for f in frames),
+                         "alphaomega")
+        self.assertEqual(body.count(b"data: [DONE]"), 1)
+        self.assertTrue(body.endswith(b"data: [DONE]\n\n"))
+        self.assertNotIn(b'"error"', body)
+
+    async def test_responses_route_wire_contract(self):
+        self.require_bounded()
+        if BoundedStreamingResponse is None:
+            self.skipTest("bounded outward stream only")
+        self.use_frontend_ipc()
+        handler = object.__new__(serving_responses.OpenAIServingResponses)
+        handler.tokenizer_manager = self.manager
+        handler.tool_call_parser = handler.reasoning_parser = None
+        handler.enable_response_store = handler.enable_prompt_tokens_details = False
+        request = ResponsesRequest(model="fixture", input="hi", stream=True)
+        ctx = serving_responses.SimpleContext()
+        engine = handler._generate_with_builtin_tools(
+            "resp-wire", None, self.obj("resp-wire"), {}, ctx)
+        generator = handler.responses_stream_generator_non_harmony(
+            request, {}, engine, "fixture", None, NS(), require_reasoning=False)
+        response = BoundedStreamingResponse(
+            generator, media_type="text/event-stream")
+        asgi, _ = await self.drive_response(response, "/v1/responses")
+        body = asgi.body
+        events = self.sse_events(body)
+        names = [name for name, _ in events]
+        self.assertEqual(names[0], "response.created")
+        self.assertIn("response.in_progress", names)
+        self.assertEqual(names[-1], "response.completed")
+        self.assertEqual(names.count("response.completed"), 1)
+        text = "".join(
+            event.get("delta") or ""
+            for name, event in events
+            if name == "response.output_text.delta"
+        )
+        self.assertEqual(text, "alphaomega")
+        completed = events[-1][1]
+        usage = completed["response"]["usage"]
+        self.assertEqual(usage["input_tokens"], 19)
+        self.assertGreaterEqual(usage["output_tokens"], 1)
+        self.assertNotIn(b'"error"', body)
 
 
 if __name__ == "__main__":

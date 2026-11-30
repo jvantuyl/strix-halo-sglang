@@ -17,9 +17,11 @@ duck-typed scheduler state, and feeds it into:
   * the tokenizer-side transport-blocked and HTTP-only drain counts, which
     are intentionally separate from scheduler occupancy.
 
-HTTP-only drain is owned by the outward response: a child enters it when its
-terminal frame starts being written and leaves it when that write completes.
-It is never counted as a scheduler request.
+HTTP-only drain is owned by the outer streaming response: a child enters it
+when its terminal frame is handed to the adapter and leaves it only after the
+adapter's finish, usage and final sends complete (or on teardown), cleared
+once by ``BoundedStreamingResponse``.  A non-streaming result is drained by
+its tokenizer generator.  It is never counted as a scheduler request.
 """
 
 from __future__ import annotations
@@ -871,6 +873,23 @@ def patch_tokenizer_manager(srt: Path) -> None:
     def http_drain_rids(self) -> List[str]:
         \"\"\"Retired children whose terminal HTTP frame is still being written.\"\"\"
         return list(self._http_drain)
+
+    def finish_http_drain(self) -> None:
+        \"\"\"Release every HTTP-only drain child once the response is done.
+
+        The outer streaming response owns this boundary: it calls the method
+        after its adapter's finish/usage/final sends complete (or on teardown),
+        so a retired child is not reported as drained while the outer frame is
+        still pending.  The tokenizer generator no longer clears a streaming
+        child early.
+        \"\"\"
+        if not self._http_drain:
+            return
+        self._http_drain.clear()
+        manager = getattr(self, "_manager", None)
+        update = getattr(manager, "_update_outward_census", None)
+        if update is not None:
+            update()
 """,
         "OutwardStream drain members",
     )
@@ -1032,12 +1051,38 @@ def patch_tokenizer_manager(srt: Path) -> None:
             if held is not None:
                 release(*held)
             release(*unreleased)
-            if drain_stream is not None:
+            if drain_stream is not None and not is_stream:
+                # A streaming response owns its drain entry through the outer
+                # response's adapter finish, usage and final sends; only a
+                # non-streaming result is drained here.
                 drain_stream.note_http_drained(obj.rid)
                 self._update_outward_census()
 """,
         "terminal drain release",
     )
+    path.write_text(source)
+
+
+def patch_outward_response(srt: Path) -> None:
+    path = srt / "entrypoints/outward_stream.py"
+    source = path.read_text()
+    source = replace_once(
+        source,
+        """        await super().__call__(scope, receive, send_with_deadline)
+""",
+        """        try:
+            await super().__call__(scope, receive, send_with_deadline)
+        finally:
+            # The response owns the HTTP-only drain entry through its last
+            # send (or teardown); clear it once when the response finishes.
+            stream = scope.get(OUTWARD_STREAM_SCOPE_KEY)
+            finish = getattr(stream, "finish_http_drain", None)
+            if finish is not None:
+                finish()
+""",
+        "outward response drain ownership",
+    )
+    compile(source, str(path), "exec")
     path.write_text(source)
 
 
@@ -1127,6 +1172,7 @@ def main() -> None:
     patch_metrics_collector(srt)
     patch_metrics_reporter(srt)
     patch_tokenizer_manager(srt)
+    patch_outward_response(srt)
     patch_v1_loads(srt)
     print("patch 71: one request census for loads, metrics and logs")
 

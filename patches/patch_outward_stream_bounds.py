@@ -153,6 +153,27 @@ def _outward_output_bytes(out: Dict[Any, Any]) -> int:
         return 1024
 
 
+def _outward_terminal_error(out: Dict[Any, Any], message: str) -> Dict[Any, Any]:
+    """Replace an over-budget terminal output with the explicit error terminal.
+
+    The terminal is the client's last frame; it is only accepted within the
+    budget.  Its RID has already been retired when the producer sees it, so no
+    scheduler abort echo can deliver the failure.  The adapter formats a
+    streaming abort finish reason as a system error, keeping exactly one
+    terminal error frame (and the model payload out of the response).
+    """
+    meta_info = dict(out.get("meta_info") or {})
+    meta_info["finish_reason"] = {
+        "type": "abort",
+        "status_code": HTTPStatus.INTERNAL_SERVER_ERROR,
+        "message": message,
+    }
+    terminal = {"text": "", "output_ids": [], "meta_info": meta_info}
+    if "prompt_token_ids" in out:
+        terminal["prompt_token_ids"] = out["prompt_token_ids"]
+    return terminal
+
+
 '''
 
 ENV_DEFAULTS = '''    # Bounded outward streaming (patch 70).  One streaming response owns one
@@ -210,6 +231,24 @@ STREAM_MEMBERS = '''    def __init__(self, manager: "TokenizerManager"):
         if self.first_content_at is not None:
             return None
         return self.first_content_seconds - (time.monotonic() - self.started_at)
+
+    def expire_first_content(self) -> bool:
+        """Fail the stream once when the first-content deadline has passed.
+
+        Shared by the ordinary response generator and the hidden ``n > 1``
+        warmup: neither comments/setup frames nor the hidden child's own
+        output satisfies or extends the original outward deadline.
+        """
+        if self.failure is not None:
+            return False
+        remaining = self.first_content_remaining()
+        if remaining is None or remaining > 0:
+            return False
+        self.fail(
+            "first_content_deadline",
+            f"no model content within {self.first_content_seconds:.1f}s",
+        )
+        return True
 
     def note_heartbeat(self) -> bool:
         """Count one emitted heartbeat comment; False means a cap is hit."""
@@ -280,18 +319,7 @@ NEW_STREAM_FUNCTION = '''    async def _stream_one_response(
                 stream.note_content()
 
         def expire_first_content():
-            if (
-                stream is not None
-                and stream.failure is None
-                and stream.first_content_remaining() is not None
-                and stream.first_content_remaining() <= 0
-            ):
-                stream.fail(
-                    "first_content_deadline",
-                    f"no model content within {stream.first_content_seconds:.1f}s",
-                )
-                return True
-            return False
+            return stream is not None and stream.expire_first_content()
 
         last_out = time.monotonic()
         try:
@@ -548,17 +576,26 @@ def patch_tokenizer_manager() -> None:
                     nbytes = _outward_output_bytes(out_dict)
                     if not stream.charge(nbytes):
                         stream.release(1, nbytes)
-                        if not state.finished:
-                            # The newest output is the excess; the stream fails
-                            # explicitly and the abort echo is the terminal frame.
-                            out_dict = None
-                        stream.fail(
-                            "output_backlog",
+                        message = (
                             "stream output backlog exceeded "
                             f"({stream.pending_chunks} chunks / "
-                            f"{stream.pending_bytes} bytes pending)",
+                            f"{stream.pending_bytes} bytes pending)"
                         )
-                    elif out_dict is not None:
+                        if state.finished:
+                            # Output that fits stays charged through its send
+                            # completion; an over-budget terminal is replaced
+                            # by the explicit error terminal instead of being
+                            # retained and sent as a success.  Its RID is
+                            # already retired, so the abort below cannot echo:
+                            # the adapter formats this dict for the client.
+                            out_dict = _outward_terminal_error(out_dict, message)
+                        else:
+                            # The newest output is the excess; the stream fails
+                            # explicitly and the abort echo is the terminal
+                            # frame.
+                            out_dict = None
+                        stream.fail("output_backlog", message)
+                    else:
                         state.outward_charges.append((1, nbytes))
                 elif stream is not None and stream.failure is not None:
                     # Already failed explicitly; do not retain more model
@@ -589,36 +626,140 @@ def patch_tokenizer_manager() -> None:
     source = source[:start] + NEW_STREAM_FUNCTION + "\n" + source[end:]
     source = replace_once(
         source,
-        "    async def _stream_with_idle(self, gen, rids):",
-        '''    async def _stream_with_idle(self, gen, rids, stream=None):''',
-        "_stream_with_idle signature",
+        '''    async def _stream_with_idle(self, gen, rids):
+        """Forward one child generator, adding the outward idle floor."""''',
+        '''    async def _stream_with_idle(
+        self, gen, rids, stream=None, idle_heartbeat=True
+    ):
+        """Forward one child generator, adding the outward idle floor.
+
+        The hidden n>1 warmup has no adapter of its own, so this wrapper also
+        carries the outward stream's first-model-content deadline.
+        """''',
+        "_stream_with_idle docstring",
     )
     source = replace_once(
         source,
-        '''                if task not in done:
+        '''                remaining = PREFILL_IDLE_HEARTBEAT_SECONDS - (
+                    time.monotonic() - last_out
+                )
+                done, _ = await asyncio.wait(
+                    {task}, timeout=max(0.0, remaining)
+                )
+                if task not in done:
                     yield self._idle_prefill_comment(rids)
                     last_out = time.monotonic()
                     continue''',
-        '''                if task not in done:
-                    frame = self._idle_prefill_comment(rids)
-                    if stream is None or stream.note_heartbeat():
-                        yield frame
-                    last_out = time.monotonic()
+        '''                timeout = None
+                if idle_heartbeat:
+                    timeout = max(
+                        0.0,
+                        PREFILL_IDLE_HEARTBEAT_SECONDS
+                        - (time.monotonic() - last_out),
+                    )
+                if stream is not None and stream.failure is None:
+                    remaining = stream.first_content_remaining()
+                    if remaining is not None:
+                        remaining = max(0.0, remaining)
+                        timeout = (
+                            remaining if timeout is None else min(timeout, remaining)
+                        )
+                done, _ = await asyncio.wait({task}, timeout=timeout)
+                if task not in done:
+                    # The hidden n>1 warmup also carries the outward
+                    # first-model-content deadline; comments, setup and the
+                    # hidden child's own output never satisfy it.
+                    if stream is not None and stream.expire_first_content():
+                        continue
+                    if idle_heartbeat:
+                        frame = self._idle_prefill_comment(rids)
+                        if stream is None or stream.note_heartbeat():
+                            yield frame
+                        last_out = time.monotonic()
                     continue''',
-        "_stream_with_idle heartbeat",
+        "_stream_with_idle deadline and heartbeat",
     )
     source = replace_once(
         source,
-        '''                    stream = self._stream_with_idle(
+        '''                try:
+                    output = task.result()
+                except StopAsyncIteration:
+                    return
+                yield output''',
+        '''                try:
+                    output = task.result()
+                except StopAsyncIteration:
+                    return
+                except fastapi.HTTPException as exc:
+                    if stream is None or stream.failure is None:
+                        raise
+                    # The hidden warmup child is non-streaming, so the pin
+                    # raises instead of yielding an abort terminal.  The
+                    # failure belongs to the outer response, whose adapter
+                    # needs the explicit error terminal as a dict.
+                    yield {
+                        "text": "",
+                        "output_ids": [],
+                        "meta_info": {
+                            "id": rids[0],
+                            "finish_reason": {
+                                "type": "abort",
+                                "status_code": HTTPStatus.INTERNAL_SERVER_ERROR,
+                                "message": stream.failure_message
+                                or str(exc.detail),
+                            },
+                        },
+                    }
+                    return
+                yield output''',
+        "_stream_with_idle warmup error terminal",
+    )
+    source = replace_once(
+        source,
+        '''                if getattr(obj, "prefill_heartbeat_idle", False):
+                    stream = self._stream_with_idle(
                         self._wait_one_response(tmp_obj, request),
                         (tmp_obj.rid,),
-                    )''',
-        '''                    stream = self._stream_with_idle(
+                    )
+                else:
+                    stream = self._wait_one_response(tmp_obj, request)
+                async for output in stream:
+                    if isinstance(output, PrefillComment):
+                        yield output
+                    else:
+                        break''',
+        '''                if (
+                    getattr(obj, "prefill_heartbeat_idle", False)
+                    or outward_stream is not None
+                ):
+                    stream = self._stream_with_idle(
                         self._wait_one_response(tmp_obj, request),
                         (tmp_obj.rid,),
                         outward_stream,
-                    )''',
-        "_stream_with_idle call",
+                        idle_heartbeat=bool(
+                            getattr(obj, "prefill_heartbeat_idle", False)
+                        ),
+                    )
+                else:
+                    stream = self._wait_one_response(tmp_obj, request)
+                async for output in stream:
+                    if isinstance(output, PrefillComment):
+                        yield output
+                    else:
+                        if (
+                            outward_stream is not None
+                            and outward_stream.failure is not None
+                        ):
+                            # The hidden warmup failed this outward stream;
+                            # its explicit error terminal is the response's.
+                            yield output
+                        break
+                # The loop reads the warmup result, not the child's stream;
+                # close the wrapper instead of leaving it suspended.
+                await stream.aclose()
+                if outward_stream is not None and outward_stream.failure is not None:
+                    return''',
+        "_stream_with_idle warmup enforcement",
     )
     source = replace_once(
         source,

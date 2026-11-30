@@ -421,6 +421,7 @@ def stream_classes():
             "note_http_drain_started",
             "note_http_drained",
             "http_drain_rids",
+            "finish_http_drain",
             "abort",
         },
         ns,
@@ -496,6 +497,35 @@ class OutwardCensusTest(unittest.TestCase):
         self.manager._update_outward_census()
         self.assertEqual(self.manager.outward_request_counts(), (0, 0))
         self.assertEqual(self.collector.calls[-1], (0, 0))
+
+    def test_outer_response_releases_drain_once_at_final_send(self):
+        """The outer response, not the tokenizer generator, ends HTTP drain."""
+        stream = self.manager.open_outward_stream()
+        state = self.state("terminal")
+        state.outward_stream = stream
+        stream.note_dispatched("terminal", state)
+
+        # The scheduler released the child and the adapter is still writing
+        # its finish/usage/[DONE] frames: drain is visible, occupancy is not.
+        stream.note_retired("terminal")
+        stream.note_http_drain_started("terminal")
+        self.manager._update_outward_census()
+        self.assertEqual(self.manager.outward_request_counts(), (0, 1))
+        self.assertEqual(self.collector.calls[-1], (0, 1))
+
+        before = len(self.collector.calls)
+        stream.finish_http_drain()
+        self.assertEqual(self.manager.outward_request_counts(), (0, 0))
+        self.assertEqual(stream.http_drain_rids(), [])
+        self.assertEqual(len(self.collector.calls), before + 1)
+        self.assertEqual(self.collector.calls[-1], (0, 0))
+
+        # A repeated completion or teardown is idempotent.
+        stream.finish_http_drain()
+        self.assertEqual(len(self.collector.calls), before + 1)
+
+        census = CENSUS_MOD.SchedulerRequestCensus(scheduler()).snapshot()
+        self.assertEqual(census.total, 0)
 
     def test_undispatched_children_are_never_blocked(self):
         stream = self.manager.open_outward_stream()
