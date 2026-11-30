@@ -293,6 +293,18 @@ def check_pinned_tree(src: Path, steps: list[tuple[str, str]]) -> int:
                 "budgeted write/restore windows (real file backend, budget/faults)",
                 result.returncode == 0,
             )
+            # Focused CPU gate for the file LRU eviction telemetry (patch 67).
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tests/check_hicache_eviction_metrics.py"),
+                    str(src),
+                ]
+            )
+            check(
+                "file LRU eviction telemetry (real capped backend, Prometheus route)",
+                result.returncode == 0,
+            )
 
     check("Dockerfile defaults to the production backport profile",
           arg_default("SGLANG_BACKPORT_PROFILE") == "production")

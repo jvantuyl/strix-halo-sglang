@@ -122,6 +122,15 @@ def patch_production(root: Path) -> None:
             continue
         if marker in path.read_text():
             raise SystemExit(f"trial staging helper leaked into production: {path}")
+    # Trial-only file-eviction telemetry (patch 67) must not reach production.
+    for path, marker in (
+        (src / "mem_cache/storage/file/lru_file_evictor.py", "FileEvictionSnapshot"),
+        (src / "mem_cache/storage/file/lru_file_evictor.py", "eviction_snapshot"),
+        (src / "mem_cache/hicache_storage.py", "eviction_snapshot"),
+        (src / "observability/metrics_collector.py", "hicache_file_evicted"),
+    ):
+        if marker in path.read_text():
+            raise SystemExit(f"trial eviction telemetry leaked into production: {path}")
     print("hicache-stream: production profile guards intact; no windowing applied")
 
 
@@ -2369,10 +2378,140 @@ REPORTER_NEW = """        host_total = host_pool.logical_size
 """
 
 
+# ---------------------------------------------------------------------------
+# file-backend LRU eviction telemetry: cumulative, per-source, paired
+# ---------------------------------------------------------------------------
+METRICS_IMPORTS_OLD = """import dataclasses
+import logging
+import os
+import time
+"""
+
+METRICS_IMPORTS_NEW = """import dataclasses
+import logging
+import os
+import threading
+import time
+"""
+
+STORAGE_METRICS_OLD = """@dataclass
+class StorageMetrics:
+    prefetch_pgs: List[int] = field(default_factory=list)
+    backup_pgs: List[int] = field(default_factory=list)
+    prefetch_bandwidth: List[float] = field(default_factory=list)
+    backup_bandwidth: List[float] = field(default_factory=list)
+"""
+
+STORAGE_METRICS_NEW = """@dataclass
+class StorageMetrics:
+    prefetch_pgs: List[int] = field(default_factory=list)
+    backup_pgs: List[int] = field(default_factory=list)
+    prefetch_bandwidth: List[float] = field(default_factory=list)
+    backup_bandwidth: List[float] = field(default_factory=list)
+    # Paired cumulative file-eviction totals from a backend that reclaims
+    # managed files (HiCacheFile), including any startup trim. This is the
+    # backend's whole process-lifetime snapshot, not a per-poll delta.
+    file_evictions: Optional[Any] = None
+"""
+
+COLLECTOR_INIT_OLD = """        self.labels = labels
+
+        self.prefetched_tokens_total = Counter(
+"""
+
+COLLECTOR_INIT_NEW = '''        self.labels = labels
+
+        # HiCache file backend: cumulative managed-file reclamation. Only a
+        # successful LRU unlink of a committed file advances these (the
+        # startup trim included); explicit clears, failed unlinks, victims
+        # already missing and temporary/pending cleanup never count. Logical
+        # payload bytes, not disk blocks, I/O bytes or GPU KV evictions.
+        self.hicache_file_evicted_files_total = Counter(
+            name="sglang:hicache_file_evicted_files_total",
+            documentation="Managed HiCache file-backend files successfully "
+            "unlinked by the LRU, including the startup trim.",
+            labelnames=labels.keys(),
+        )
+        self.hicache_file_evicted_bytes_total = Counter(
+            name="sglang:hicache_file_evicted_bytes_total",
+            documentation="Logical payload bytes of managed HiCache "
+            "file-backend files successfully unlinked by the LRU, including "
+            "the startup trim. Not disk blocks, I/O bytes or GPU KV.",
+            labelnames=labels.keys(),
+        )
+        # Bind the labeled series at zero so a clean store's first scrape is
+        # (0, 0) rather than an absent series.
+        self.hicache_file_evicted_files_total.labels(**self.labels)
+        self.hicache_file_evicted_bytes_total.labels(**self.labels)
+        # Last cumulative (files, bytes) seen per backend source id. The
+        # collector adds only increments: a replacement backend is a new
+        # source, so its totals add onto the existing series instead of
+        # resetting or replaying them.
+        self._file_eviction_lock = threading.Lock()
+        self._file_eviction_seen: Dict[Any, tuple] = {}
+
+        self.prefetched_tokens_total = Counter(
+'''
+
+LOG_STORAGE_METRICS_OLD = """    def log_storage_metrics(self, storage_metrics: Optional[StorageMetrics] = None):
+        if storage_metrics is None:
+            return
+
+        assert isinstance(storage_metrics, StorageMetrics)
+
+        for v in storage_metrics.prefetch_pgs:
+"""
+
+LOG_STORAGE_METRICS_NEW = '''    def log_file_evictions(self, snapshot: Any) -> None:
+        """Accumulate one backend's cumulative file-eviction snapshot.
+
+        The first poll of a source contributes its whole total, so a store
+        trimmed at startup reports that trim on the first scrape. Later polls
+        contribute only the increment, so repeated polls and scrapes without
+        new evictions add nothing. A replaced backend has a new source id; its
+        own totals add onto the existing series without resetting it.
+        """
+        if snapshot is None:
+            return
+        source = snapshot.source
+        files = int(snapshot.files)
+        logical_bytes = int(snapshot.logical_bytes)
+        with self._file_eviction_lock:
+            prev_files, prev_bytes = self._file_eviction_seen.get(source, (0, 0))
+            self._file_eviction_seen[source] = (files, logical_bytes)
+        files_delta = files - prev_files
+        bytes_delta = logical_bytes - prev_bytes
+        if files_delta > 0:
+            self.hicache_file_evicted_files_total.labels(**self.labels).inc(
+                files_delta
+            )
+        if bytes_delta > 0:
+            self.hicache_file_evicted_bytes_total.labels(**self.labels).inc(
+                bytes_delta
+            )
+
+    def log_storage_metrics(self, storage_metrics: Optional[StorageMetrics] = None):
+        if storage_metrics is None:
+            return
+
+        assert isinstance(storage_metrics, StorageMetrics)
+
+        snapshot = getattr(storage_metrics, "file_evictions", None)
+        if snapshot is not None:
+            self.log_file_evictions(snapshot)
+
+        for v in storage_metrics.prefetch_pgs:
+'''
+
+
 def patch_metrics(root: Path) -> None:
     src = root / "python/sglang/srt"
     patch_file(
         src / "observability/metrics_collector.py",
+        (METRICS_IMPORTS_OLD, METRICS_IMPORTS_NEW),
+        (STORAGE_METRICS_OLD, STORAGE_METRICS_NEW),
+        (COLLECTOR_INIT_OLD, COLLECTOR_INIT_NEW),
+        (LOG_STORAGE_METRICS_OLD, LOG_STORAGE_METRICS_NEW),
         (STATS_OLD, STATS_NEW),
         (GAUGES_OLD, GAUGES_NEW),
         (LOG_STATS_OLD, LOG_STATS_NEW),
@@ -3218,10 +3357,155 @@ READ_PAGE_NEW = '''    def _note_scratch(self, delta: int) -> None:
 '''
 
 
+# ---------------------------------------------------------------------------
+# storage/file/lru_file_evictor.py: exact successful-unlink eviction totals
+# ---------------------------------------------------------------------------
+EVICTOR_IMPORTS_OLD = """import argparse
+import logging
+import os
+import threading
+from collections import OrderedDict
+from typing import Any, Callable, Optional, Set, Tuple
+"""
+
+EVICTOR_IMPORTS_NEW = """import argparse
+import itertools
+import logging
+import os
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Set, Tuple
+"""
+
+EVICTOR_SNAPSHOT_TYPE = '''# One process-wide source id per evictor: a collector can tell a replacement
+# backend from the one already counted, so its totals add to the exported
+# series instead of resetting or replaying them.
+_EVICTION_SOURCE_IDS = itertools.count(1)
+
+
+@dataclass(frozen=True)
+class FileEvictionSnapshot:
+    """Paired cumulative eviction totals for one HiCacheFile backend.
+
+    ``files`` and ``logical_bytes`` advance together, once per managed
+    committed file the LRU successfully unlinked (startup trim included).
+    ``source`` identifies the backend instance that produced them, so the
+    storage collector can accumulate increments across replacement.
+    """
+
+    source: int
+    files: int
+    logical_bytes: int
+
+
+'''
+
+EVICTOR_INIT_OLD = """        self._lru: OrderedDict[str, int] = OrderedDict()
+        self._pending_writes: Set[str] = set()
+        self._total_bytes: int = 0
+        self._lock = threading.Lock()
+"""
+
+EVICTOR_INIT_NEW = """        self._lru: OrderedDict[str, int] = OrderedDict()
+        self._pending_writes: Set[str] = set()
+        self._total_bytes: int = 0
+        self._lock = threading.Lock()
+        # Cumulative eviction telemetry: exactly the committed files this
+        # evictor successfully unlinked and their tracked logical bytes. The
+        # short telemetry lock is separate from the eviction I/O lock so a
+        # metrics poll never waits behind a long eviction pass.
+        self._eviction_source = next(_EVICTION_SOURCE_IDS)
+        self._eviction_lock = threading.Lock()
+        self._evicted_files = 0
+        self._evicted_bytes = 0
+"""
+
+EVICTOR_METHODS = '''    def eviction_snapshot(self) -> FileEvictionSnapshot:
+        """Paired cumulative ``(source, files, logical bytes)`` for the collector.
+
+        Takes only the small telemetry lock: the eviction/filesystem lock and
+        any file I/O are untouched, so a periodic metrics poll cannot stall
+        behind a long eviction pass.
+        """
+        with self._eviction_lock:
+            return FileEvictionSnapshot(
+                self._eviction_source, self._evicted_files, self._evicted_bytes
+            )
+
+    def _record_eviction(self, logical_bytes: int) -> None:
+        """Count one successfully unlinked committed victim. Caller holds _lock."""
+        with self._eviction_lock:
+            self._evicted_files += 1
+            self._evicted_bytes += logical_bytes
+
+'''
+
+EVICTOR_VICTIM_OLD = """        tensor_path = os.path.join(self.file_path, f"{evict_stem}.bin")
+        try:
+            os.remove(tensor_path)
+            freed = evict_size
+"""
+
+EVICTOR_VICTIM_NEW = """        tensor_path = os.path.join(self.file_path, f"{evict_stem}.bin")
+        removed = False
+        try:
+            os.remove(tensor_path)
+            removed = True
+            freed = evict_size
+"""
+
+EVICTOR_VICTIM_TAIL_OLD = """        self._total_bytes -= evict_size
+        return "evicted", freed
+"""
+
+EVICTOR_VICTIM_TAIL_NEW = """        self._total_bytes -= evict_size
+        if removed:
+            # Only a real successful unlink of a tracked committed file is an
+            # eviction; a missing victim or a failed unlink is not.
+            self._record_eviction(evict_size)
+        return "evicted", freed
+"""
+
+STORAGE_GET_STATS_OLD = '''            logger.error(f"Failed to clear HiCacheFile storage: {e}")
+            return False
+'''
+
+STORAGE_GET_STATS_NEW = STORAGE_GET_STATS_OLD + '''
+    def get_stats(self):
+        """Paired cumulative file-eviction totals for the storage collector.
+
+        ``HiCacheFile`` is the backend that reclaims managed files, so it
+        publishes its evictor's cumulative snapshot here. Reading it takes
+        only the evictor's small telemetry lock; the eviction I/O lock is
+        never held across a metrics poll. A backend replaced in the same
+        process gets a new source id, which the collector accumulates onto
+        the existing series instead of resetting it.
+        """
+        from sglang.srt.observability.metrics_collector import StorageMetrics
+
+        return StorageMetrics(file_evictions=self._evictor.eviction_snapshot())
+'''
+
+
+def patch_evictor(root: Path) -> None:
+    path = root / "python/sglang/srt/mem_cache/storage/file/lru_file_evictor.py"
+    patch_file(
+        path,
+        (EVICTOR_IMPORTS_OLD, EVICTOR_IMPORTS_NEW),
+        (EVICTOR_INIT_OLD, EVICTOR_INIT_NEW),
+        (EVICTOR_VICTIM_OLD, EVICTOR_VICTIM_NEW),
+        (EVICTOR_VICTIM_TAIL_OLD, EVICTOR_VICTIM_TAIL_NEW),
+    )
+    insert_before(path, "class LRUFileEvictor:", EVICTOR_SNAPSHOT_TYPE)
+    insert_before(path, "    def _fs_stats(self) -> Optional[tuple]:", EVICTOR_METHODS)
+
+
 def patch_storage(root: Path) -> None:
     patch_file(
         root / "python/sglang/srt/mem_cache/hicache_storage.py",
         (READ_PAGE_OLD, READ_PAGE_NEW),
+        (STORAGE_GET_STATS_OLD, STORAGE_GET_STATS_NEW),
     )
 
 
@@ -3489,6 +3773,7 @@ def patch_trial(root: Path) -> None:
     patch_cache(root)
     patch_metrics(root)
     patch_host_pools(root)
+    patch_evictor(root)
     patch_storage(root)
     patch_cache_controller(root)
     patch_assembler(root)

@@ -177,15 +177,68 @@ windowed path for spans that do not:
    drained exactly once with no progress. The storage-fetch-in-flight abort
    path is unchanged and still releases through its own ack/tail split.
 
+9. **File-LRU eviction telemetry.** The file backend already had all
+   reclamation in `LRUFileEvictor`; this patch makes its successful work
+   observable without inventing a second accounting path:
+   `FileEvictionSnapshot(source, files, logical_bytes)` is one process-wide
+   source id plus paired cumulative totals. A victim increments them only in
+   `_evict_one_lru_locked` when `os.remove` really succeeded, and only for a
+   tracked committed `.bin` page (the index guards uncommitted reservations):
+   `files += 1` and `logical_bytes += ` the page's tracked payload size. The
+   startup scan/trim of an over-cap store runs through the same helper, so its
+   trims are in the first snapshot. A failed unlink (logged, re-pinned),
+   a victim that is already missing (`FileNotFoundError`), an explicit
+   `clear()` (which wipes files but keeps the cumulative totals), a reservation
+   that is aborted, and temporary `.tmp` cleanup on a failed write never
+   increment or reset the totals. Increments use a separate short telemetry
+   lock; `eviction_snapshot()` takes only that lock, so a metrics poll never
+   waits behind the eviction/filesystem `_lock` or its unlink I/O.
+   `HiCacheFile.get_stats()` publishes the snapshot as
+   `StorageMetrics.file_evictions` (the base class still returns `None`).
+   `StorageMetricsCollector` creates
+   `sglang:hicache_file_evicted_files_total` and
+   `sglang:hicache_file_evicted_bytes_total` with its existing
+   `storage_backend`/`tp_rank`/`dp_rank`/`pp_rank`/`pp_size`/`attn_cp_*`
+   labels and binds both series at zero, so a clean store's first scrape is
+   `(0, 0)` rather than absent. `log_storage_metrics` accumulates each poll
+   as a per-source increment: the first poll of a source contributes its whole
+   total (startup trim included), repeated polls and scrapes add nothing, and
+   a backend replaced in the same process is a new source whose totals add
+   onto the existing series instead of resetting or replaying it. A process
+   restart starts new counters; there is no persistent state or backfill.
+   These are logical payload bytes of managed files, not disk blocks, I/O
+   bytes or GPU KV evictions, and one token page is normally one file per
+   pool (KV and each sidecar). The production profile asserts every marker of
+   this telemetry is absent, so the default build and any non-HiCache runtime
+   behavior are unchanged.
+   `tests/check_hicache_eviction_metrics.py` (39 checks) drives the real
+   capped `HiCacheFile` with real pages: write-triggered eviction (equal and
+   unequal sizes), startup trim of an over-cap store, an injected failed
+   unlink, an externally deleted victim, `clear()`, aborted reservations and
+   failed-write temp cleanup; it holds the eviction `_lock` to prove the
+   snapshot does not wait for it; and it exercises the real collector's first
+   poll, repeated polls and backend replacement. A child process in
+   Prometheus multiprocess mode then drives the same backend/collector through
+   the pin's real `add_prometheus_middleware` route with a private registry
+   and no listening port, asserting both names, the exact label set, `(0, 0)`
+   on a clean store, the first eviction, repeated scrapes and the startup trim
+   after replacement.
+   `tests/check_hicache_eviction_export.py` is the same real backend +
+   collector + `/metrics` route fixture for the staged candidate image (no
+   model, GPU or port); it prints the exact samples and a JSON summary, e.g.
+   files `0.0 -> 1.0 -> 1.0 -> 4.0` and bytes `0.0 -> 40.0 -> 40.0 -> 100.0`
+   for a clean store, one 40-byte eviction, repeated scrapes and a 3-file/60-B
+   startup trim after replacement.
+
 The CPU gate is the existing two-profile replay:
 
 ```sh
 TMPDIR=/var/tmp python3 tests/check_patches.py --test-hicache-disk
 ```
 
-Its trial replay now runs both focused files, `tests/check_hicache_disk.py`
-(155 checks, patch 66) and `tests/check_hicache_stream.py` (236 checks, this
-patch). The stream test drives a real `HiCacheFile` store in a temporary
+Its trial replay now runs three focused files, `tests/check_hicache_disk.py`
+(155 checks, patch 66), `tests/check_hicache_stream.py` (236 checks, this
+patch) and `tests/check_hicache_eviction_metrics.py` (39 checks, this patch). The stream test drives a real `HiCacheFile` store in a temporary
 directory and loads the patched modules by path, so it needs no GPU and no
 SGLang runtime. It covers: a three-window write (one D2H/storage write/free
 per batch, each batch publishing only its own KV page, the recurrent slot

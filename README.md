@@ -86,6 +86,23 @@ staging only (charged against the device carve on this UMA box); it is not the
 L3 files on disk, the reclaimable Linux page cache that serves their reads, or
 the separate ~51 GB read-only PLE table.
 
+The trial image also reports file-store reclamation through two cumulative
+Prometheus counters on the existing storage collector labels:
+`sglang:hicache_file_evicted_files_total` and
+`sglang:hicache_file_evicted_bytes_total`. They count only a managed committed
+page whose unlink actually succeeded, including the startup trim of an
+over-cap store; failed unlinks, victims deleted outside the backend, an
+explicit `clear()` and temporary/pending cleanup do not count or reset them.
+Bytes are logical payload bytes, not disk blocks, I/O bytes or GPU KV
+evictions. The counters are cumulative for the scheduler process (the first
+scrape includes the startup trim, repeated scrapes never double-count, and a
+process restart starts at zero), with no persistent state or backfill. See
+[reading file eviction counters](docs/RUNNING_QWEN38.md#hicache-trial-reading-file-eviction-counters)
+for semantics and example queries. The CPU regression is
+`tests/check_hicache_eviction_metrics.py`; the private, GPU-free image fixture
+`tests/check_hicache_eviction_export.py` drives the real backend, storage
+collector and `/metrics` route and prints the exact samples.
+
 Verified on 2026-11-29 with exact 24-output-token parity against fresh cold
 runs at 1,984, 95,936 and 262,080 cached tokens restored from `storage` only,
 and zero host-owned prefixes after drain. These are fixed synthetic fixtures:
