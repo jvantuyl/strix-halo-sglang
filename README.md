@@ -142,6 +142,26 @@ and no storage-only restore ran there. Throughput and restart/reboot
 durability remain unverified. See
 [the runbook](docs/RUNNING_QWEN38.md#measured-production-checks-and-scope-limits-2026-11-29).
 
+### Qwen serving and diagnostics
+
+The locally validated runtime is source `59a13ee` (image `sha256:b4a18a5a…`).
+Both build profiles skip optional checkpoint publication under
+[Mamba slot pressure](docs/RUNNING_QWEN38.md#width-12-mamba-slot-pressure-patch-68)
+without dropping the request's recurrent state. They also bound streaming
+output and cancel only the affected request IDs, and share one request
+census across scheduler logs, `/v1/loads` and Prometheus. See patches 69–71
+in [What the image adds](docs/RUNNING_QWEN38.md#what-the-image-adds).
+
+The `hicache-trial` profile alone reports
+[actual cache consumption](docs/RUNNING_QWEN38.md#hicache-trial-reading-actual-use-counters)
+at the first target prompt forward, not at lookup or transfer. An early
+Dockerfile layer adds the HSA alias for
+[bundled `rocprofv3`](docs/RUNNING_QWEN38.md#opt-in-kernel-profiling-bundled-rocprofv3);
+normal serving never starts the profiler. The pinned CPU replay command
+above passed 151/151 production-profile and 154/154 trial-profile checks.
+This is local validation, not a production rollout or a change to defaults.
+The maintenance work has not been released.
+
 ## Quickstart
 
 Build the image:
