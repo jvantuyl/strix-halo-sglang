@@ -159,8 +159,14 @@ Dockerfile layer adds the HSA alias for
 [bundled `rocprofv3`](docs/RUNNING_QWEN38.md#opt-in-kernel-profiling-bundled-rocprofv3);
 normal serving never starts the profiler. The pinned CPU replay command
 above passed 151/151 production-profile and 154/154 trial-profile checks.
-This is local validation, not a production rollout or a change to defaults.
-The maintenance work has not been released.
+
+At the operator's direction, cerebro's production service was restored to
+the immutable image above with a decode log interval of `14`. All other
+original serving flags, assets and the storage mount were retained, and
+rollback copies remain intact. Independent checks `VAL-RESTORE-101` and
+`VAL-RESTORE-102` passed on 2026-12-01. No experimental flags were deployed
+as part of the restoration. This was adoption on one host, not a public
+release or a change to defaults; the commits remain local.
 
 ## Quickstart
 
