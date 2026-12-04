@@ -987,13 +987,16 @@ def test_deferred_window() -> None:
     # The arena is short while the first window's fill ack frees its staging.
     real_alloc = kv_host.alloc
     kv_host.alloc = lambda n: None
-    progressed = True
+    progressed = False
     for ack in list(pipeline._stream_load_acks):
         progressed = pipeline.try_finish_load_back(ack)
     state = pipeline.streamed_restores.get(handle)
     check(
+        # Patch 73: the fill ack itself was consumed, so the verdict is True
+        # even though the next window deferred -- the old False verdict made
+        # loading_check pop ongoing_load_back[synthetic_id] and KeyError.
         "a short arena defers the next window instead of settling",
-        progressed is False and state is not None and state.deferred,
+        progressed is True and state is not None and state.deferred,
         f"progressed={progressed}",
     )
     check(
@@ -1483,8 +1486,12 @@ def _check_h2d_abort_drained(
         budget.leased_bytes,
     )
     check(
+        # Patch 73: a synthetic stream ack with no live entry is consumed
+        # (True) with an error log instead of returning False -- the old
+        # False verdict made loading_check KeyError on the duplicate id.
+        # State-wise it stays a no-op: sizes, idleness and no progress.
         "a repeated late ack is a no-op",
-        pipeline.try_finish_load_back(ack) is False
+        pipeline.try_finish_load_back(ack) is True
         and (
             kv_host.available_size(),
             mamba_host.available_size(),

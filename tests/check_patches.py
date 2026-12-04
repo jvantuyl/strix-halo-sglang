@@ -335,6 +335,18 @@ def check_pinned_tree(src: Path, steps: list[tuple[str, str]]) -> int:
                 "file LRU eviction telemetry (real capped backend, Prometheus route)",
                 result.returncode == 0,
             )
+            # Focused CPU gate for the stream-ack consumption guard (patch 73).
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tests/check_hicache_ack_guard.py"),
+                    str(src),
+                ]
+            )
+            check(
+                "stream-ack consumption guard (deferred windows, duplicates, unknown acks)",
+                result.returncode == 0,
+            )
 
     check("Dockerfile defaults to the production backport profile",
           arg_default("SGLANG_BACKPORT_PROFILE") == "production")

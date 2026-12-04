@@ -692,3 +692,18 @@ RUN python3 /tmp/patch_request_census.py && rm /tmp/patch_request_census.py
 # asserts the pin's scheduler/cache/collector are untouched.
 COPY patches/patch_hicache_actual_use.py /tmp/patch_hicache_actual_use.py
 RUN python3 /tmp/patch_hicache_actual_use.py && rm /tmp/patch_hicache_actual_use.py
+
+# --- patch 73: stream-ack consumption guard (trial profile only) ---
+# A streamed-restore window's H2D fill ack is a synthetic id (-(1<<40)-n).
+# _try_finish_stream_load returned False when the NEXT window deferred
+# (aux_capacity), so loading_check popped ongoing_load_back[synthetic_id]
+# and KeyError-crashed the scheduler (three crashes on 2026-12-04, each
+# right after an aux_capacity window deferral, plus the teardown-time
+# double-free assert).  The ack consumer now returns True whenever it popped
+# a state, synthetic ids never reach ongoing_load_back (consumed with a
+# producer-context error log), a storage-lookup reissue cannot resubmit an
+# in-flight window, and loading_check skips and logs any unmatched ack id
+# instead of crashing.  The production profile asserts the cache is
+# untouched.
+COPY patches/patch_hicache_ack_guard.py /tmp/patch_hicache_ack_guard.py
+RUN python3 /tmp/patch_hicache_ack_guard.py && rm /tmp/patch_hicache_ack_guard.py
