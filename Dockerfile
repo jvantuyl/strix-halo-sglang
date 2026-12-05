@@ -722,3 +722,15 @@ RUN python3 /tmp/patch_hicache_ack_guard.py && rm /tmp/patch_hicache_ack_guard.p
 # hard error.  Applies to both profiles.
 COPY patches/patch_prefill_alloc_backpressure.py /tmp/patch_prefill_alloc_backpressure.py
 RUN python3 /tmp/patch_prefill_alloc_backpressure.py && rm /tmp/patch_prefill_alloc_backpressure.py
+
+# --- patch 75: fsched accepts --max-running-requests 2..12 ---
+# Patch 57's gate demanded exactly cap 12.  The startup gate now admits the
+# whole graph-covered, curve-calibrated range (2..12 inclusive; above 12 the
+# recorded cost curves and captured decode graphs end, and an unset cap
+# still fails so the flag stays explicit under fsched), and the validated
+# cap is threaded into FairScheduler: the admission clamp and the
+# N-dispatch skip guard (one full cohort rotation without service) scale
+# with the actual cap instead of the calibration ceiling.  Cap 12 behavior
+# is unchanged.  Applies to both profiles.
+COPY patches/patch_fsched_cap_range.py /tmp/patch_fsched_cap_range.py
+RUN python3 /tmp/patch_fsched_cap_range.py && rm /tmp/patch_fsched_cap_range.py

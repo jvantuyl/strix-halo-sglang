@@ -253,6 +253,11 @@ def check_pinned_tree(src: Path, steps: list[tuple[str, str]]) -> int:
     result = subprocess.run([sys.executable, str(ROOT / "tests/check_fsched_mtp_off.py"), str(src)])
     check("fsched MTP-on/off startup and service accounting", result.returncode == 0)
 
+    # Patch 75 is profile-independent: the cap-range gate and the cap-scaled
+    # clamp/skip guard must hold in both replays.
+    result = subprocess.run([sys.executable, str(ROOT / "tests/check_fsched_cap_range.py"), str(src)])
+    check("fsched cap range (gate, clamp, skip guard, cap-12 parity)", result.returncode == 0)
+
     # Patch 68 is profile-independent: the unfinished-checkpoint fallback must
     # hold in both replays, so run it before the trial-only disk gate.
     result = subprocess.run(

@@ -11,7 +11,11 @@ from collections import Counter, deque
 from dataclasses import dataclass
 
 
-CAP, POSITIONS, SECONDS = 12, 2048, 2.7
+# CAP is the calibration ceiling: the recorded cost curves end at 12
+# generation rows, so no fsched cohort may run wider. The scheduler passes
+# its validated --max-running-requests as `cap`, which may be any value in
+# [CAP_LOW, CAP]; the default keeps the original 12-row semantics.
+CAP, CAP_LOW, POSITIONS, SECONDS = 12, 2, 2048, 2.7
 GEN, BAND = 1 / 3, .5
 log = logging.getLogger(__name__)
 
@@ -143,11 +147,12 @@ class Edge:
 
 
 class Round:
-    def __init__(self, waiting, chunk, gen, slots, page, grid, speculative=True):
+    def __init__(self, waiting, chunk, gen, slots, page, grid, speculative=True, cap=CAP):
         self.speculative = speculative
+        self.cap = cap
         self.gen = [account(r) for r in gen if not r.finished()]
         self.page = page
-        self.slots = min(slots, CAP - len(self.gen))
+        self.slots = min(slots, self.cap - len(self.gen))
         self.chunk = chunk
         # Admission window is FIFO. Beyond it only followers of eligible
         # physical work earn credit, without consuming an additional row.
@@ -166,7 +171,7 @@ class Round:
         for members in groups.values():
             owner = chunk if chunk in members else max(
                 (r for r in members if r in starts),
-                key=lambda r: (account(r).skips >= CAP, account(r).lag, account(r).weight))
+                key=lambda r: (account(r).skips >= self.cap, account(r).lag, account(r).weight))
             self.edges[owner] = Edge(owner, members, starts[owner], grid)
         self.both = bool(self.edges and self.gen)
         self.rate = {}
@@ -174,7 +179,10 @@ class Round:
                                    (self.gen, GEN)):
             self.rate.update({a: f * (fraction if self.both else 1.)
                               for a, f in shares({a: a.weight for a in accounts}).items()})
-        self.guard = max((a for a in self.rate if a.since >= .5 or a.skips >= CAP),
+        # A skip guard fires after one full cohort rotation without service:
+        # `cap` dispatches could have paid every row once, so the threshold
+        # scales with the running cap (12 at the original cap 12).
+        self.guard = max((a for a in self.rate if a.since >= .5 or a.skips >= self.cap),
                          key=lambda a: (a.skips, a.since), default=None)
 
     def pack(self, g):
@@ -247,9 +255,12 @@ class Round:
 
 
 class FairScheduler:
-    def __init__(self, page, grid, speculative=True):
+    def __init__(self, page, grid, speculative=True, cap=CAP):
+        if not isinstance(cap, int) or not CAP_LOW <= cap <= CAP:
+            raise ValueError(f"fsched cap must be an int in [{CAP_LOW}, {CAP}] generation rows, got {cap!r}")
         self.page, self.grid = page, grid
         self.speculative = speculative
+        self.cap = cap
         self.debt = 0.
         self.epoch = self.sequence = 0
         self.pending = deque()
@@ -270,7 +281,8 @@ class FairScheduler:
         self.name = "native"
 
     def plan(self, waiting, chunk, running, slots):
-        self.round = Round(waiting, chunk, running, slots, self.page, self.grid, self.speculative)
+        self.round = Round(waiting, chunk, running, slots, self.page, self.grid,
+                           self.speculative, self.cap)
         self.name, queue, limit = self.round.choose(self.debt)
         return self.name, queue, limit
 
