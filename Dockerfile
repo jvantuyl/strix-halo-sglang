@@ -707,3 +707,18 @@ RUN python3 /tmp/patch_hicache_actual_use.py && rm /tmp/patch_hicache_actual_use
 # untouched.
 COPY patches/patch_hicache_ack_guard.py /tmp/patch_hicache_ack_guard.py
 RUN python3 /tmp/patch_hicache_ack_guard.py && rm /tmp/patch_hicache_ack_guard.py
+
+# --- patch 74: prefill-allocation backpressure instead of a scheduler crash ---
+# When the paged KV token pool saturates at admission time (full-token
+# usage 1.00 with pinned radix nodes freeing nothing -- two scheduler
+# kills on 2026-12-02 and 2026-12-04), alloc_paged_token_slots_extend
+# raised RuntimeError and the unit auto-restart lost all in-flight work.
+# The failure now raises a dedicated PrefillAllocExhaustedError and
+# get_new_batch_prefill backs the admitted-but-unlaunched batch out:
+# new requests are requeued (one-tick deferral), a chunked continuation is
+# aborted cleanly through patch 69's exact-RID seam, and the running
+# decode batch is untouched (mixed-chunk decode rows merge only after a
+# successful alloc).  Every other raise out of prepare_for_extend stays a
+# hard error.  Applies to both profiles.
+COPY patches/patch_prefill_alloc_backpressure.py /tmp/patch_prefill_alloc_backpressure.py
+RUN python3 /tmp/patch_prefill_alloc_backpressure.py && rm /tmp/patch_prefill_alloc_backpressure.py

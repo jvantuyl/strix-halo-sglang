@@ -273,6 +273,17 @@ def check_pinned_tree(src: Path, steps: list[tuple[str, str]]) -> int:
         result.returncode == 0,
     )
 
+    # Patch 74 is profile-independent: prefill-allocation backpressure must
+    # hold in both replays (new-request defer, continuation abort, decode
+    # protection, hard-error preservation).
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "tests/check_prefill_alloc_backpressure.py"), str(src)]
+    )
+    check(
+        "prefill-allocation backpressure (defer, continuation abort, decode safety)",
+        result.returncode == 0,
+    )
+
     # Patch 71 is profile-independent: one request census must hold in both
     # replays, including the blocked -> retired -> HTTP-drain transition.
     result = subprocess.run(
