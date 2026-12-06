@@ -144,6 +144,9 @@ durability remain unverified. See
 
 ### Qwen serving and diagnostics
 
+For read-only AMDGPU troubleshooting during existing activity, see the
+[AMDGPU profiling skill](.factory/skills/amdgpu-profiling/SKILL.md).
+
 The locally validated runtime is source `59a13ee` (image `sha256:b4a18a5a…`).
 Both build profiles skip optional checkpoint publication under
 [Mamba slot pressure](docs/RUNNING_QWEN38.md#width-12-mamba-slot-pressure-patch-68)
