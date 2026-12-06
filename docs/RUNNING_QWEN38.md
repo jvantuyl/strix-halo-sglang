@@ -35,6 +35,17 @@ patch 76/77 window is staged as `strix-halo-sglang:prod-next`
 commit 8c02240); see
 `docs/MAINTENANCE_WINDOW_SOURCEID_SNAPSHOT.md`.
 
+Tag convention (`systemd/README.md` is the reference): the stable running
+deployment is always tagged `strix-halo-sglang:prod` AND `:dev` (same
+digest; today both are 9b073cd0…). `:prod` is permanent — the rollback
+target, moved only on a validated rollover. During development `:dev`
+moves ahead of `:prod`, the candidate is served from
+`~/.config/qwen38-sglang.dev.env` via the `zz-dev.conf.example` /
+`zzz-dev.conf` override (repo template, copied into the drop-in dir only
+for the cycle), and production env files are never the testbed. Rollover =
+retag the validated digest to `:prod`, switch the production env's
+`SGLANG_IMAGE` digest, remove the dev override, re-sync `:dev`.
+
 Watch `journalctl --user -a -u qwen38-sglang.service -f` for
 `Scheduler idle: no requests in flight or waiting.` The whole message is
 gray (ANSI 90) unless `SGLANG_QWEN4_STATUS_COLOR=0`. It appears once

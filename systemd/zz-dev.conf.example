@@ -1,0 +1,25 @@
+# DEV OVERRIDE loader — TEMPLATE, not an installed drop-in.
+#
+# Deliberately NOT shipped as an active name: a file ending .conf in
+# ~/.config/systemd/user/qwen38-sglang.service.d/ is loaded on EVERY start,
+# so this template lives in the repo and is copied in by hand only for the
+# duration of a dev cycle. It loads ~/.config/qwen38-sglang.dev.env LAST
+# (zzz- sorts after every zz- drop-in, including zz-production.conf), which
+# is what lets a dev image pin / env delta override production without
+# touching any production env file.
+#
+# To test an image or env change:
+#   1. cp ~/.config/qwen38-sglang.production.env ~/.config/qwen38-sglang.dev.env
+#      and edit the dev deltas (image pin, flags) into the copy.
+#      Production env files are never the testbed.
+#   2. cp systemd/zz-dev.conf.example \
+#      ~/.config/systemd/user/qwen38-sglang.service.d/zzz-dev.conf
+#   3. systemctl --user daemon-reload && systemctl --user restart qwen38-sglang.service
+#
+# When done (validated or aborted):
+#   rm ~/.config/systemd/user/qwen38-sglang.service.d/zzz-dev.conf
+#   systemctl --user daemon-reload && systemctl --user restart qwen38-sglang.service
+#
+# See the prod/dev tag convention in systemd/README.md.
+[Service]
+EnvironmentFile=%h/.config/qwen38-sglang.dev.env

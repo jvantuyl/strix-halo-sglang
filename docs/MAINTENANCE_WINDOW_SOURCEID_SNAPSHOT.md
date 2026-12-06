@@ -67,20 +67,24 @@ Layer cache makes the build a tail-only rebuild (a few minutes); the running
 container keeps its old image layers. Check `df -h /var/lib/containerd` first
 (containerd is on its own volume, not /home).
 
-## 3. Env file changes (`~/.config/qwen38-sglang.production.env`)
+## 3. Env file changes (`~/.config/qwen38-sglang.dev.env`)
 
-This file is the LAST-loaded EnvironmentFile (via the `zz-production.conf`
-drop-in), so anything written here masks the earlier files. Archive first:
+Under the prod/dev convention this window IS the dev cycle: deploy on the
+dev override, roll over to production only after validation (section 6).
+`~/.config/qwen38-sglang.dev.env` is already prepared as a copy of
+`qwen38-sglang.production.env` with the image pin at the staged digest.
+Archive first:
 
-`cp ~/.config/qwen38-sglang.production.env ~/.config/qwen38-sglang.production.env.pre-sourceid`
+`cp ~/.config/qwen38-sglang.dev.env ~/.config/qwen38-sglang.dev.env.pre-sourceid`
 
 Then, in that file:
 
 * `SGLANG_IMAGE=sha256:8c8387ca4d6f09b392b01b576579921c25a705c15cbb00a00b507b19fcade4fb`
-  (digest pin, per the env convention; human tag
-  `strix-halo-sglang:prod-next`, commit 8c02240)
-* ADD a full `SGLANG_DOCKER_ARGS` line here — do not "extend" a line in
-  place: the effective value currently lives in
+  (already set: digest pin, per the env convention; human tag
+  `strix-halo-sglang:prod-next` = the dev tag during this cycle, commit 8c02240)
+* ADD a full `SGLANG_DOCKER_ARGS` line here (zzz-dev.conf loads this file
+  after zz-production.conf, so it masks release62's value) — do not
+  "extend" a line in place: the effective value currently lives in
   `~/.config/qwen38-sglang.env.release62` (hotset 4194304 plus the draft
   and QSA-Q8 mounts), and the line below is that value extended with the
   event stream, the key-map mount, and — optionally, the default is 5 —
@@ -99,13 +103,19 @@ SGLANG_DOCKER_ARGS="-e SGLANG_QSA_TILELANG=0 -e SGLANG_QSA_DECODE_FLASH_ATTN=1 -
   a key yet — enable it only after all clients send keys and an exempted
   health path exists.)
 
-Everything else in the env file (MODEL_DIR, PLE_DIR, presharded dir, context,
-MTP flags, system prompt) is unchanged; the model on disk and its caches are
-untouched, so the boot reuses the PLE table and presharded dump as usual.
+Everything else in the dev env file (MODEL_DIR, PLE_DIR, presharded dir,
+context, MTP flags, system prompt — inherited from the production copy) is
+unchanged; the model on disk and its caches are untouched, so the boot
+reuses the PLE table and presharded dump as usual.
 
 ## 4. Deploy + verify
 
+Install the dev override (loads the dev env last; remove it at rollover):
+
 ```
+cp ~/strix-halo-sglang/systemd/zz-dev.conf.example \
+   ~/.config/systemd/user/qwen38-sglang.service.d/zzz-dev.conf
+systemctl --user daemon-reload
 systemctl --user restart qwen38-sglang.service
 journalctl --user -a -u qwen38-sglang.service -f
 ```
@@ -141,15 +151,44 @@ EOF
   `source` (`anonymous` until clients send keys, then their label) and
   `session`.
 
-## 5. Rollback
+## 5. Rollback (during the dev cycle)
+
+`~/.config/qwen38-sglang.production.env` was never touched — rollback is
+just removing the dev override:
 
 ```
-cp ~/.config/qwen38-sglang.production.env.pre-sourceid ~/.config/qwen38-sglang.production.env
+rm ~/.config/systemd/user/qwen38-sglang.service.d/zzz-dev.conf
+systemctl --user daemon-reload
 systemctl --user restart qwen38-sglang.service
 ```
 
-That restores image sha256:9b073cd0… (`strix-halo-sglang:prod`,
-commit ddcafa4) and the old effective docker args (release62's line, event
-stream off, no key-map mount) — the two patches are inert without the env,
-and the model/caches were never touched. The successor image can stay
-on the host (or be deleted; rebuild is cheap from the commit).
+That restores image sha256:9b073cd0… (`strix-halo-sglang:prod`, commit
+ddcafa4) and the old effective docker args (release62's line, event stream
+off, no key-map mount) — the two patches are inert without the env, and the
+model/caches were never touched. The successor image can stay on the host
+(or be deleted; rebuild is cheap from the commit).
+
+## 6. Post-window rollover (dev -> prod), after validation
+
+Once the event stream, source telemetry and cache snapshots are verified
+over real traffic:
+
+```
+# 1. Freeze the validated digest as the new prod tag (old :prod left in
+#    place as the rollback target; retag only on validated rollover).
+docker tag strix-halo-sglang:prod-next strix-halo-sglang:prod
+# 2. Archive and switch the production env pin (the digest, not the tag).
+cp ~/.config/qwen38-sglang.production.env ~/.config/qwen38-sglang.production.env.pre-8c02240
+$EDITOR ~/.config/qwen38-sglang.production.env   # SGLANG_IMAGE=sha256:8c8387ca…,
+                                                 # plus the window's SGLANG_DOCKER_ARGS
+# 3. Remove the dev override (the production env now carries everything).
+rm ~/.config/systemd/user/qwen38-sglang.service.d/zzz-dev.conf
+systemctl --user daemon-reload
+systemctl --user restart qwen38-sglang.service
+# 4. Stable again: re-sync :dev to the same digest.
+docker tag strix-halo-sglang:prod-next strix-halo-sglang:dev
+```
+
+Rollback after rollover: restore `qwen38-sglang.production.env.pre-8c02240`
+(re-pins sha256:9b073cd0…) — that image is still tagged (the old `:prod`
+alias was not moved) and its presharded dump/PLE caches are on disk.
