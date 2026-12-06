@@ -1,0 +1,12 @@
+# Final site-local production overlay loader.
+# Install as ~/.config/systemd/user/qwen38-sglang.service.d/zz-production.conf
+# (the zz- prefix sorts it after every numbered profile drop-in and after
+# zz-boot-memgate.conf: b < p, so this stays the LAST EnvironmentFile).
+#
+# Together with ~/.config/qwen38-sglang.production.env this pins the running
+# image digest and the deployment-only opt-ins; everything else comes from
+# the earlier environment files. The env file holds the values — this
+# drop-in only loads it. Rollback: remove this drop-in, run
+# `systemctl --user daemon-reload`, then start the unit.
+[Service]
+EnvironmentFile=%h/.config/qwen38-sglang.production.env

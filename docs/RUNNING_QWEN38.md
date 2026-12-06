@@ -15,15 +15,25 @@ off.
 
 ## Current production release and scheduling trial on cerebro
 
-Port 8000 runs the patch 62 **production** profile. The final drop-in
-`98-release62.conf` loads `~/.config/qwen38-sglang.env.release62`. It pins
-`SGLANG_IMAGE` to `sha256:cae33c79680def8adeef028e7f334cc7972a3f37bd1ff28d3c19e60f86c0f2c4`
-and preserves the native-Q8 `SGLANG_DOCKER_ARGS` except for
+Port 8000 runs the HiCache **production** profile (since 2026-11-29; renamed
+from the release-62 stack on 2026-12-05). The final drop-in
+`zz-production.conf` loads `~/.config/qwen38-sglang.production.env` last; it
+pins `SGLANG_IMAGE` to
+`sha256:9b073cd092be74eaead1d496f5ea288353984d6f5423bce3e0f5792361a8765e`
+(commit ddcafa4; human tag `strix-halo-sglang:production`) and sets
+`QWEN38_HICACHE_ENABLE=1` plus the request cap and full
+`QWEN38_EXTRA_ARGS` (fsched, conservativeness 1.2). The underlying
+`SGLANG_DOCKER_ARGS` still come from `98-release62.conf` loading
+`~/.config/qwen38-sglang.env.release62`, which pins the superseded image
+`sha256:cae33c79680def8adeef028e7f334cc7972a3f37bd1ff28d3c19e60f86c0f2c4`
+and the native-Q8 `SGLANG_DOCKER_ARGS` with
 `SGLANG_QWEN4_PLE_HOTSET_ROWS=4194304` (previously 2097152). This is the
 host embedding cache, not KV: 640 MiB of row payload plus 72 MiB of index,
-keys and flags in the scheduler's shared hotset. The two HiCache restore
-backports are still absent. Native prefix caching stays on; HiCache and
-forward-pass metrics stay off.
+keys and flags in the scheduler's shared hotset. The successor for the
+patch 76/77 window is staged as `strix-halo-sglang:production-next`
+(`sha256:8c8387ca4d6f09b392b01b576579921c25a705c15cbb00a00b507b19fcade4fb`,
+commit 8c02240); see
+`docs/MAINTENANCE_WINDOW_SOURCEID_SNAPSHOT.md`.
 
 Watch `journalctl --user -a -u qwen38-sglang.service -f` for
 `Scheduler idle: no requests in flight or waiting.` The whole message is
@@ -491,13 +501,14 @@ read the effective set rather than the base env alone:
   `--schedule-policy fsched --chunked-prefill-size 2048 --enable-mixed-chunk
   --prefill-decode-interval 0` in `QWEN38_EXTRA_ARGS`;
 - `99-release65.conf` overrides the image and heartbeat after it;
-- the final site-local drop-in must sort after `99-release65.conf`. Use a
-  `zz-` prefixed name such as the verified `zz-hicache-production.conf`
-  loading `~/.config/qwen38-sglang.env.hicache-production`; a name like
+- the final site-local drop-in must sort after `99-release65.conf` and
+  `zz-boot-memgate.conf`. Use the verified `zz-production.conf` loading
+  `~/.config/qwen38-sglang.production.env` (zz- sorts after every numbered
+  drop-in, and `production` after `boot-memgate`); a numbered name like
   `99-hicache-optin.conf` sorts *before* `99-release65.conf` (compare `h`
   with `r` after the shared `99-` prefix), so release65's image would win
   and the opt-in would not take effect. The drop-in sets only
-  `SGLANG_IMAGE=<hicache-trial image>` and `QWEN38_HICACHE_ENABLE=1` (plus
+  `SGLANG_IMAGE=<production image digest>` and `QWEN38_HICACHE_ENABLE=1` (plus
   the mount/store when not using the defaults). Never rewrite
   `QWEN38_EXTRA_ARGS` or the scheduler knobs.
 
@@ -509,7 +520,11 @@ fail-closed boundaries with stubbed Docker/findmnt, without a GPU or service.
 
 #### Validated production order (2026-11-29)
 
-The deployment used exactly that later-sorting name. The readback listed the
+The deployment used exactly that later-sorting name (then
+`zz-hicache-production.conf` loading
+`~/.config/qwen38-sglang.env.hicache-production`; both renamed to
+`zz-production.conf` / `qwen38-sglang.production.env` on 2026-12-05). The
+readback listed the
 environment files in the order ending `.release65, .hicache-production`, and
 the drop-ins ending `99-release65.conf, zz-hicache-production.conf`; the
 re-exported `QWEN38_EXTRA_ARGS` equalled the `96-fsched57.conf` value

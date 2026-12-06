@@ -17,7 +17,11 @@ ExecStart=%h/strix-halo-sglang/start-qwen38.sh $QWEN38_EXTRA_ARGS
 ExecStopPost=-/usr/bin/docker rm -f ${SGLANG_CONTAINER}
 TimeoutStartSec=600
 TimeoutStopSec=120
-Restart=on-failure
+# always: the server must come back from any exit, including SGLang's
+# exit-0-after-child-crash cleanup. An explicit `systemctl stop` still
+# suppresses the restart (model swaps keep working). Pairs with the
+# zz-boot-memgate.conf drop-in (restart pacing + boot memory gate).
+Restart=always
 RestartSec=20
 
 [Install]

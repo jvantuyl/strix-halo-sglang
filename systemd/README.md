@@ -9,6 +9,8 @@ environment file.
 |---|---|---|
 | `qwen38-sglang.service` | `~/.config/systemd/user/qwen38-sglang.service` | Runs `start-qwen38.sh` (the `docker run` in the foreground) with the variables from the env file |
 | `qwen38-sglang.env.example` | `~/.config/qwen38-sglang.env` | Checkpoint, PLE cache dir, container name, request cap, extra sglang flags (MTP) |
+| `zz-boot-memgate.conf` | `~/.config/systemd/user/qwen38-sglang.service.d/zz-boot-memgate.conf` | Boot gate (refuse to start under a `MemAvailable` floor) plus restart pacing (`RestartSec`, `StartLimit*`) so an OOM crash cannot become a 4-hour boot loop. Tune the 4 GB floor to the host. |
+| `zz-production.conf.example` | `~/.config/systemd/user/qwen38-sglang.service.d/zz-production.conf` | Final site-local overlay loader: adds `EnvironmentFile=%h/.config/qwen38-sglang.production.env` last (zz- sorts after every numbered drop-in), where the running image digest and deployment opt-ins (e.g. `QWEN38_HICACHE_ENABLE=1`) live. Copy and adapt; the env file itself is site-local and not shipped. |
 
 ## Install
 
@@ -17,12 +19,25 @@ environment file.
 sudo loginctl enable-linger "$USER"
 
 # the unit
-install -d ~/.config/systemd/user
+install -d ~/.config/systemd/user ~/.config/systemd/user/qwen38-sglang.service.d
 install -m 644 systemd/qwen38-sglang.service ~/.config/systemd/user/
+install -m 644 systemd/zz-boot-memgate.conf \
+        ~/.config/systemd/user/qwen38-sglang.service.d/
 install -m 600 systemd/qwen38-sglang.env.example ~/.config/qwen38-sglang.env
 $EDITOR ~/.config/qwen38-sglang.env      # MODEL_DIR, PLE_DIR, names, cap, MTP flags
 systemctl --user daemon-reload
 systemctl --user enable --now qwen38-sglang.service
+```
+
+For the layered production profile (per-release image digests and opt-ins
+stacked via drop-ins), also install a site-local final overlay:
+
+```bash
+install -m 644 systemd/zz-production.conf.example \
+        ~/.config/systemd/user/qwen38-sglang.service.d/zz-production.conf
+install -m 600 /dev/null ~/.config/qwen38-sglang.production.env
+$EDITOR ~/.config/qwen38-sglang.production.env   # SGLANG_IMAGE digest, opt-ins
+systemctl --user daemon-reload
 ```
 
 `qwen38-sglang.service` expects the repository at `~/strix-halo-sglang`;
@@ -36,7 +51,8 @@ edit `ExecStart` if it lives elsewhere. From a shell without a session
   so `ExecStartPre` polls `docker info` until the daemon answers. Loading
   takes 3–4 minutes, or 2–3 with `QWEN38_PRESHARDED_DIR` set (one 7-minute
   boot per image to write the dump; see the runbook's Load time section);
-  `Restart=on-failure` covers a failed load.
+  `Restart=always` covers a failed load (with `zz-boot-memgate.conf`, at a
+  paced `RestartSec=30` and a 5-in-10-min start limit).
 - Stopping the unit with requests in flight takes the full 120 s
   `TimeoutStopSec`: the server drains them until it is killed. An idle
   server stops in about 15 s.
