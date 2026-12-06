@@ -734,3 +734,26 @@ RUN python3 /tmp/patch_prefill_alloc_backpressure.py && rm /tmp/patch_prefill_al
 # is unchanged.  Applies to both profiles.
 COPY patches/patch_fsched_cap_range.py /tmp/patch_fsched_cap_range.py
 RUN python3 /tmp/patch_fsched_cap_range.py && rm /tmp/patch_fsched_cap_range.py
+
+# --- patch 76: provisioned request source identity (label only, never the key) ---
+# Clients send a per-source API key (Authorization: Bearer/x-api-key); the
+# server maps sha256(key) -> provisioned label via SGLANG_SOURCE_KEY_MAP (a
+# JSON list of {sha256, label}; the raw key and its digest never surface in
+# logs/events/errors). Unknown keys -> "unknown", no key -> "anonymous".
+# x-sglang-session passes through sanitized (control chars stripped, 128
+# chars). SGLANG_REQUIRE_SOURCE_KEY=1 (default off) rejects anonymous/unknown
+# with 401. Labels ride the req_received/req_finished events (patch 35) and
+# TokenizedGenerateReqInput. Provision with tools/provision_source_key.py.
+# See patches/76-source-identity.md.
+COPY patches/patch_source_identity.py /tmp/patch_source_identity.py
+RUN python3 /tmp/patch_source_identity.py && rm /tmp/patch_source_identity.py
+
+# --- patch 77: periodic cache-state snapshot event on the event stream ---
+# SGLANG_SNAPSHOT_INTERVAL=<seconds> (default 5, <=0 disables): one
+# cache_snapshot event per interval on patch 35's scheduler PUB socket with
+# token/Mamba pool occupancy, radix evictable size, HiCache host/staging/file
+# tiers, cumulative PLE gather + hotset stats and fsched debt/cohort state.
+# Read-only serialization of existing counters; one interval check per
+# scheduler iteration. See patches/77-cache-snapshot.md.
+COPY patches/patch_cache_snapshot.py /tmp/patch_cache_snapshot.py
+RUN python3 /tmp/patch_cache_snapshot.py && rm /tmp/patch_cache_snapshot.py

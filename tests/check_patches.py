@@ -299,6 +299,28 @@ def check_pinned_tree(src: Path, steps: list[tuple[str, str]]) -> int:
         result.returncode == 0,
     )
 
+    # Patch 76 is profile-independent: the source-identity contract must hold
+    # in both replays (labels only, no key material, session sanitization,
+    # default-off gate, event wiring).
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "tests/check_source_identity.py"), str(src)]
+    )
+    check(
+        "provisioned source identity (labels only, session sanitize, gate)",
+        result.returncode == 0,
+    )
+
+    # Patch 77 is profile-independent: the cache_snapshot event must hold in
+    # both replays (interval gating, counter reconstruction, non-destructive
+    # PLE drains, resilience).
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "tests/check_cache_snapshot.py"), str(src)]
+    )
+    check(
+        "periodic cache-state snapshot event (interval, counters, resilience)",
+        result.returncode == 0,
+    )
+
     if "--test-ple-hotset" in sys.argv:
         # Exercise the replayed source before the temporary checkout is removed.
         test = ROOT / "tests/check_ple_hotset_eviction.py"
