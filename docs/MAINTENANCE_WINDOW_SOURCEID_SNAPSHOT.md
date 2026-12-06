@@ -5,7 +5,7 @@ orchestrator to execute at window time. Read together with
 `docs/RUNNING_QWEN38.md` (the authoritative runbook) and
 `patches/76-source-identity.md` / `patches/77-cache-snapshot.md`.
 
-Current production state: image `strix-halo-sglang:production`
+Current production state: image `strix-halo-sglang:prod`
 (sha256:9b073cd092be74eaead1d496f5ea288353984d6f5423bce3e0f5792361a8765e,
 commit ddcafa4, hicache-trial backport profile — do NOT let the surviving
 transitional `hicache-trial-*` docker tags fool you; the env pins the
@@ -55,11 +55,11 @@ host consumers reach both at the same addresses. The cache_snapshot events
 ```
 cd ~/strix-halo-sglang
 docker build --build-arg SGLANG_BACKPORT_PROFILE=hicache-trial \
-  -t strix-halo-sglang:production-next .
+  -t strix-halo-sglang:prod-next .
 ```
 
 (The successor image for commit 8c02240 is already built and staged on
-cerebro as `strix-halo-sglang:production-next`,
+cerebro as `strix-halo-sglang:prod-next`,
 sha256:8c8387ca4d6f09b392b01b576579921c25a705c15cbb00a00b507b19fcade4fb;
 skip the build there.)
 
@@ -78,7 +78,7 @@ Then, in that file:
 
 * `SGLANG_IMAGE=sha256:8c8387ca4d6f09b392b01b576579921c25a705c15cbb00a00b507b19fcade4fb`
   (digest pin, per the env convention; human tag
-  `strix-halo-sglang:production-next`, commit 8c02240)
+  `strix-halo-sglang:prod-next`, commit 8c02240)
 * ADD a full `SGLANG_DOCKER_ARGS` line here — do not "extend" a line in
   place: the effective value currently lives in
   `~/.config/qwen38-sglang.env.release62` (hotset 4194304 plus the draft
@@ -148,7 +148,7 @@ cp ~/.config/qwen38-sglang.production.env.pre-sourceid ~/.config/qwen38-sglang.p
 systemctl --user restart qwen38-sglang.service
 ```
 
-That restores image sha256:9b073cd0… (`strix-halo-sglang:production`,
+That restores image sha256:9b073cd0… (`strix-halo-sglang:prod`,
 commit ddcafa4) and the old effective docker args (release62's line, event
 stream off, no key-map mount) — the two patches are inert without the env,
 and the model/caches were never touched. The successor image can stay

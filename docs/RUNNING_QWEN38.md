@@ -20,7 +20,7 @@ from the release-62 stack on 2026-12-05). The final drop-in
 `zz-production.conf` loads `~/.config/qwen38-sglang.production.env` last; it
 pins `SGLANG_IMAGE` to
 `sha256:9b073cd092be74eaead1d496f5ea288353984d6f5423bce3e0f5792361a8765e`
-(commit ddcafa4; human tag `strix-halo-sglang:production`) and sets
+(commit ddcafa4; human tag `strix-halo-sglang:prod`) and sets
 `QWEN38_HICACHE_ENABLE=1` plus the request cap and full
 `QWEN38_EXTRA_ARGS` (fsched, conservativeness 1.2). The underlying
 `SGLANG_DOCKER_ARGS` still come from `98-release62.conf` loading
@@ -30,7 +30,7 @@ and the native-Q8 `SGLANG_DOCKER_ARGS` with
 `SGLANG_QWEN4_PLE_HOTSET_ROWS=4194304` (previously 2097152). This is the
 host embedding cache, not KV: 640 MiB of row payload plus 72 MiB of index,
 keys and flags in the scheduler's shared hotset. The successor for the
-patch 76/77 window is staged as `strix-halo-sglang:production-next`
+patch 76/77 window is staged as `strix-halo-sglang:prod-next`
 (`sha256:8c8387ca4d6f09b392b01b576579921c25a705c15cbb00a00b507b19fcade4fb`,
 commit 8c02240); see
 `docs/MAINTENANCE_WINDOW_SOURCEID_SNAPSHOT.md`.
